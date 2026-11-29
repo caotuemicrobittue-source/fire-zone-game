@@ -1,0 +1,8 @@
+{
+  "name": "lửa chùa",
+  "description": "tôi nhờ gemini làm",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

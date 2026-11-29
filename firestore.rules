@@ -1,0 +1,257 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll([
+        'uid', 'displayName', 'tag', 'avatarColor', 'selectedChar',
+        'charSkinId', 'weaponSkinId', 'gold', 'rankPoints', 'kills',
+        'wins', 'matchesPlayed', 'weaponLevels', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'email', 'displayName', 'tag', 'avatarColor', 'selectedChar',
+        'charSkinId', 'ownedCharSkins', 'weaponSkinId', 'ownedWeaponSkins',
+        'gold', 'rankPoints', 'kills', 'wins', 'matchesPlayed',
+        'weaponLevels', 'createdAt', 'updatedAt'
+      ])
+      && data.uid is string
+      && data.uid == request.auth.uid
+      && data.uid == userId
+      && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+      && data.displayName is string
+      && data.displayName.size() >= 2
+      && data.displayName.size() <= 24
+      && data.tag is string
+      && data.tag.size() >= 4
+      && data.tag.size() <= 6
+      && data.tag.matches('^[0-9]{4,6}$')
+      && data.avatarColor is string
+      && data.avatarColor.size() <= 16
+      && data.avatarColor.matches('^#[0-9A-Fa-f]{6}$')
+      && data.selectedChar in ['striker', 'sprinter', 'vanguard', 'assassin', 'medic', 'marksman']
+      && data.charSkinId in [
+        'default',
+        'male_1', 'male_2', 'male_3', 'male_4', 'male_5',
+        'male_6', 'male_7', 'male_8', 'male_9', 'male_10',
+        'female_1', 'female_2', 'female_3', 'female_4', 'female_5',
+        'female_6', 'female_7', 'female_8', 'female_9', 'female_10',
+        'inferno', 'arctic', 'golden', 'phantom'
+      ]
+      && (!('ownedCharSkins' in data) || (
+        data.ownedCharSkins is list
+        && data.ownedCharSkins.size() >= 1
+        && data.ownedCharSkins.size() <= 30
+        && data.ownedCharSkins[0] is string
+        && data.ownedCharSkins[0].size() <= 32
+      ))
+      && data.weaponSkinId in [
+        'standard', 'crimson_dragon', 'titan_gold', 'cyber_frost',
+        'obsidian_rose', 'emerald_viper', 'neon_void', 'solar_flare',
+        'evo_dragon_flame', 'evo_cyber_matrix', 'evo_galaxy_prism',
+        'evo_void_lightning', 'evo_solar_phoenix',
+        'case_hyper_beast', 'case_asiimov', 'case_blood_sport',
+        'case_printstream', 'case_dragon_lore', 'case_oni_taiji',
+        'case_cyber_katana', 'case_void_reaper', 'case_jade_emperor',
+        'case_celestial_gold'
+      ]
+      && (!('ownedWeaponSkins' in data) || (
+        data.ownedWeaponSkins is list
+        && data.ownedWeaponSkins.size() >= 1
+        && data.ownedWeaponSkins.size() <= 40
+        && data.ownedWeaponSkins[0] is string
+        && data.ownedWeaponSkins[0].size() <= 32
+      ))
+      && data.gold is int && data.gold >= 0 && data.gold <= 10000000
+      && data.rankPoints is int && data.rankPoints >= 0 && data.rankPoints <= 50000
+      && data.kills is int && data.kills >= 0 && data.kills <= 1000000
+      && data.wins is int && data.wins >= 0 && data.wins <= 1000000
+      && data.matchesPlayed is int && data.matchesPlayed >= 0 && data.matchesPlayed <= 1000000
+      && data.weaponLevels is map
+      && data.weaponLevels.size() <= 64
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicPlayer(data, userId) {
+      return data.keys().hasAll([
+        'uid', 'displayName', 'searchName', 'tag', 'avatarColor',
+        'selectedChar', 'rankPoints', 'kills', 'wins', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'displayName', 'searchName', 'tag', 'avatarColor',
+        'selectedChar', 'rankPoints', 'kills', 'wins', 'updatedAt'
+      ])
+      && data.uid is string
+      && data.uid == request.auth.uid
+      && data.uid == userId
+      && data.displayName is string
+      && data.displayName.size() >= 2
+      && data.displayName.size() <= 24
+      && data.searchName is string
+      && data.searchName.size() >= 2
+      && data.searchName.size() <= 32
+      && data.tag is string
+      && data.tag.size() >= 4
+      && data.tag.size() <= 6
+      && data.tag.matches('^[0-9]{4,6}$')
+      && data.avatarColor is string
+      && data.avatarColor.size() <= 16
+      && data.avatarColor.matches('^#[0-9A-Fa-f]{6}$')
+      && data.selectedChar in ['striker', 'sprinter', 'vanguard', 'assassin', 'medic', 'marksman']
+      && data.rankPoints is int && data.rankPoints >= 0 && data.rankPoints <= 50000
+      && data.kills is int && data.kills >= 0 && data.kills <= 1000000
+      && data.wins is int && data.wins >= 0 && data.wins <= 1000000
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidFriendship(data) {
+      return data.keys().hasAll([
+        'users', 'requesterId', 'recipientId', 'requesterName', 'recipientName',
+        'status', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'users', 'requesterId', 'recipientId', 'requesterName', 'recipientName',
+        'status', 'createdAt', 'updatedAt'
+      ])
+      && data.users is list
+      && data.users.size() == 2
+      && data.users[0] is string
+      && data.users[1] is string
+      && data.requesterId is string
+      && data.recipientId is string
+      && data.requesterId != data.recipientId
+      && data.requesterId in data.users
+      && data.recipientId in data.users
+      && data.requesterName is string && data.requesterName.size() >= 2 && data.requesterName.size() <= 24
+      && data.recipientName is string && data.recipientName.size() >= 2 && data.recipientName.size() <= 24
+      && data.status in ['pending', 'accepted']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidDirectMessage(data) {
+      return data.keys().hasAll([
+        'participants', 'roomKey', 'senderId', 'recipientId', 'senderName', 'text', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'participants', 'roomKey', 'senderId', 'recipientId', 'senderName', 'text', 'createdAt'
+      ])
+      && data.participants is list
+      && data.participants.size() == 2
+      && data.participants[0] is string
+      && data.participants[1] is string
+      && data.senderId is string
+      && data.recipientId is string
+      && data.senderId != data.recipientId
+      && data.senderId in data.participants
+      && data.recipientId in data.participants
+      && data.roomKey is string && data.roomKey.size() > 0 && data.roomKey.size() <= 260
+      && data.senderName is string && data.senderName.size() >= 2 && data.senderName.size() <= 24
+      && data.text is string && data.text.size() >= 1 && data.text.size() <= 300
+      && data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserAccount(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'tag', 'avatarColor', 'selectedChar', 'charSkinId',
+          'ownedCharSkins', 'weaponSkinId', 'ownedWeaponSkins', 'gold',
+          'rankPoints', 'kills', 'wins', 'matchesPlayed', 'weaponLevels', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /publicPlayers/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn() && resource.data.uid is string;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidPublicPlayer(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidPublicPlayer(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'searchName', 'tag', 'avatarColor', 'selectedChar',
+          'rankPoints', 'kills', 'wins', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /friendships/{pairId} {
+      allow get: if isSignedIn() && isValidId(pairId) && request.auth.uid in existing().users;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.users;
+      allow create: if isSignedIn()
+        && isValidId(pairId)
+        && isValidFriendship(incoming())
+        && incoming().requesterId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/publicPlayers/$(incoming().recipientId));
+      allow update: if isSignedIn()
+        && isValidId(pairId)
+        && isValidFriendship(incoming())
+        && existing().status == 'pending'
+        && incoming().status == 'accepted'
+        && request.auth.uid == existing().recipientId
+        && incoming().requesterId == existing().requesterId
+        && incoming().recipientId == existing().recipientId
+        && incoming().users == existing().users
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(pairId) && request.auth.uid in existing().users;
+    }
+
+    match /directMessages/{messageId} {
+      allow get: if isSignedIn() && isValidId(messageId) && request.auth.uid in existing().participants;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.participants;
+      allow create: if isSignedIn()
+        && isValidId(messageId)
+        && isValidDirectMessage(incoming())
+        && incoming().senderId == request.auth.uid
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/publicPlayers/$(incoming().recipientId));
+      allow update, delete: if false;
+    }
+  }
+}

@@ -1,0 +1,310 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Private player account profile, progression, currency, and weapon upgrade levels.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24
+        },
+        "tag": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 6,
+          "pattern": "^[0-9]{4,6}$"
+        },
+        "avatarColor": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "selectedChar": {
+          "type": "string",
+          "enum": ["striker", "sprinter", "vanguard", "assassin", "medic", "marksman"]
+        },
+        "charSkinId": {
+          "type": "string",
+          "enum": [
+            "default",
+            "male_1", "male_2", "male_3", "male_4", "male_5",
+            "male_6", "male_7", "male_8", "male_9", "male_10",
+            "female_1", "female_2", "female_3", "female_4", "female_5",
+            "female_6", "female_7", "female_8", "female_9", "female_10",
+            "inferno", "arctic", "golden", "phantom"
+          ]
+        },
+        "ownedCharSkins": {
+          "type": "array",
+          "description": "Purchased and unlocked character skin IDs."
+        },
+        "weaponSkinId": {
+          "type": "string",
+          "enum": [
+            "standard",
+            "crimson_dragon",
+            "titan_gold",
+            "cyber_frost",
+            "obsidian_rose",
+            "emerald_viper",
+            "neon_void",
+            "solar_flare",
+            "evo_dragon_flame",
+            "evo_cyber_matrix",
+            "evo_galaxy_prism",
+            "evo_void_lightning",
+            "evo_solar_phoenix",
+            "case_hyper_beast",
+            "case_asiimov",
+            "case_blood_sport",
+            "case_printstream",
+            "case_dragon_lore",
+            "case_oni_taiji",
+            "case_cyber_katana",
+            "case_void_reaper",
+            "case_jade_emperor",
+            "case_celestial_gold"
+          ]
+        },
+        "ownedWeaponSkins": {
+          "type": "array",
+          "description": "Purchased and unboxed weapon skin IDs."
+        },
+        "gold": {
+          "type": "integer"
+        },
+        "rankPoints": {
+          "type": "integer"
+        },
+        "kills": {
+          "type": "integer"
+        },
+        "wins": {
+          "type": "integer"
+        },
+        "matchesPlayed": {
+          "type": "integer"
+        },
+        "weaponLevels": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "tag",
+        "avatarColor",
+        "selectedChar",
+        "charSkinId",
+        "weaponSkinId",
+        "gold",
+        "rankPoints",
+        "kills",
+        "wins",
+        "matchesPlayed",
+        "weaponLevels",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicPlayer": {
+      "title": "PublicPlayer",
+      "description": "Public searchable player directory entry without PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24
+        },
+        "searchName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "tag": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 6,
+          "pattern": "^[0-9]{4,6}$"
+        },
+        "avatarColor": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "selectedChar": {
+          "type": "string",
+          "enum": ["striker", "sprinter", "vanguard", "assassin", "medic", "marksman"]
+        },
+        "rankPoints": {
+          "type": "integer"
+        },
+        "kills": {
+          "type": "integer"
+        },
+        "wins": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "searchName",
+        "tag",
+        "avatarColor",
+        "selectedChar",
+        "rankPoints",
+        "kills",
+        "wins",
+        "updatedAt"
+      ]
+    },
+    "Friendship": {
+      "title": "Friendship",
+      "description": "Friend request or accepted friendship between two player UIDs.",
+      "type": "object",
+      "properties": {
+        "users": {
+          "type": "array"
+        },
+        "requesterId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recipientId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "requesterName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24
+        },
+        "recipientName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "users",
+        "requesterId",
+        "recipientId",
+        "requesterName",
+        "recipientName",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DirectMessage": {
+      "title": "DirectMessage",
+      "description": "Direct chat message between two players.",
+      "type": "object",
+      "properties": {
+        "participants": {
+          "type": "array"
+        },
+        "roomKey": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "senderId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recipientId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "participants",
+        "roomKey",
+        "senderId",
+        "recipientId",
+        "senderName",
+        "text",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Private player account profile & weapon progression."
+    },
+    "/publicPlayers/{userId}": {
+      "schema": { "$ref": "#/entities/PublicPlayer" },
+      "description": "Public searchable player directory without PII."
+    },
+    "/friendships/{pairId}": {
+      "schema": { "$ref": "#/entities/Friendship" },
+      "description": "Friendships and pending requests keyed by sorted UIDs."
+    },
+    "/directMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/DirectMessage" },
+      "description": "Persisted direct chat messages between friends."
+    }
+  }
+}
