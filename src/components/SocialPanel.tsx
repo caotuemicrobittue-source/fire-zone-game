@@ -12,16 +12,20 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
+  CustomMatchConfig,
   DirectMessageDoc,
   FriendshipDoc,
   MAP_PRESETS,
   MapId,
+  MatchStartStyle,
   PartyRoomState,
   PublicPlayer,
   QueueType,
   TeamMode,
   UserAccount,
+  getPresetTeamSizes,
   getRankInfo,
+  getTeamModeLabel,
 } from '../game/types';
 import { LiveDmEvent, OnlineUserPresence } from '../network/onlineClient';
 
@@ -44,11 +48,24 @@ interface SocialPanelProps {
   onAcceptFriend: (pairId: string, requesterUid: string) => Promise<void>;
   onRemoveFriend: (pairId: string) => Promise<void>;
   onSendDm: (recipientUid: string, text: string) => Promise<void>;
-  onCreateParty: (teamMode: TeamMode, queueType: QueueType, mapId: MapId) => void;
+  onCreateParty: (
+    teamMode: TeamMode,
+    queueType: QueueType,
+    mapId: MapId,
+    custom?: Partial<CustomMatchConfig>
+  ) => void;
   onJoinParty: (code: string) => void;
   onLeaveParty: () => void;
+  onSwitchPartyTeam: (teamSide: 0 | 1, targetUid?: string) => void;
   onInviteToParty: (toUid: string) => void;
-  onUpdatePartyConfig: (cfg: Partial<Pick<PartyRoomState, 'teamMode' | 'queueType' | 'mapId'>>) => void;
+  onUpdatePartyConfig: (
+    cfg: Partial<
+      Pick<
+        PartyRoomState,
+        'teamMode' | 'queueType' | 'mapId' | 'teamASize' | 'teamBSize' | 'allowAi' | 'startStyle' | 'startingArmor'
+      >
+    >
+  ) => void;
   onSendPartyChat: (text: string) => void;
   onLaunchPartyMatch: () => void;
   onChallengeDuel: (toUid: string | null, mapId: MapId) => void;
@@ -78,6 +95,7 @@ export function SocialPanel({
   onCreateParty,
   onJoinParty,
   onLeaveParty,
+  onSwitchPartyTeam,
   onInviteToParty,
   onUpdatePartyConfig,
   onSendPartyChat,
@@ -96,6 +114,16 @@ export function SocialPanel({
   const [duelMapId, setDuelMapId] = useState<MapId>(selectedMap);
   const [duelJoinCode, setDuelJoinCode] = useState('');
   const [copiedText, setCopiedText] = useState<string | null>(null);
+
+  // Pre-creation Custom Room builder state
+  const [draftTeamMode, setDraftTeamMode] = useState<TeamMode>('10v10');
+  const [draftTeamA, setDraftTeamA] = useState<number>(10);
+  const [draftTeamB, setDraftTeamB] = useState<number>(10);
+  const [draftAllowAi, setDraftAllowAi] = useState<boolean>(false);
+  const [draftStartStyle, setDraftStartStyle] = useState<MatchStartStyle>('arena');
+  const [draftStartingArmor, setDraftStartingArmor] = useState<0 | 1 | 2 | 3>(2);
+  const [draftMapId, setDraftMapId] = useState<MapId>(selectedMap);
+  const [draftQueueType, setDraftQueueType] = useState<QueueType>('classic');
 
   useEffect(() => {
     setTab(initialTab);
@@ -211,7 +239,7 @@ export function SocialPanel({
               }`}
             >
               <Users className="h-3.5 w-3.5" />
-              <span>Lập Đội (Bù AI)</span>
+              <span>Phòng Tùy Chỉnh / Đội</span>
             </button>
             <button
               type="button"
@@ -573,43 +601,341 @@ export function SocialPanel({
             </div>
           )}
 
-          {/* TAB 3: PARTY WITH AI BACKFILL */}
+          {/* TAB 3: CUSTOM TEAM ROOM & PARTY */}
           {tab === 'party' && (
             <div className="space-y-4">
               {!party ? (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="rounded-xl border border-white/12 bg-[#0B0E14] p-5 space-y-3">
-                    <h3 className="font-display text-base font-bold text-white">
-                      TẠO PHÒNG ĐỘI MỚI
-                    </h3>
-                    <p className="text-xs text-slate-400 leading-relaxed">
-                      Lập đội 4v4 hoặc 10v10 cùng bạn bè. Nếu phòng thiếu người thật, hệ thống sẽ tự động thêm đồng đội AI và đối thủ AI để đủ quân số!
-                    </p>
-                    <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
+                  {/* Left: Quick Presets + Full Custom Match Builder */}
+                  <div className="lg:col-span-3 rounded-xl border border-white/12 bg-[#0B0E14] p-4 space-y-4">
+                    <div>
+                      <h3 className="font-display text-base font-bold text-white">
+                        TẠO PHÒNG ĐẤU ĐỘI & TÙY CHỈNH
+                      </h3>
+                      <p className="mt-1 text-xs text-slate-400">
+                        Tạo phòng riêng để đấu 10v10 không AI, thử thách 2v10, hoặc tự chỉnh số người hai phe (1–10 người/phe) và chọn đội A / B tự do.
+                      </p>
+                    </div>
+
+                    {/* Quick Launch Presets */}
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-bold text-amber-300">TẠO NHANH CHẾ ĐỘ PHỔ BIẾN</div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCreateParty('10v10', 'classic', draftMapId, {
+                              teamASize: 10,
+                              teamBSize: 10,
+                              allowAi: false,
+                              startStyle: 'arena',
+                              startingArmor: 2,
+                            })
+                          }
+                          className="rounded-xl border border-rose-400/50 bg-rose-500/18 px-3 py-2 text-left hover:bg-rose-500/28 cursor-pointer"
+                        >
+                          <div className="text-xs font-bold text-white">10v10 (Không AI)</div>
+                          <div className="text-[10px] text-rose-200">Chỉ người thật đấu nhau</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCreateParty('10v10', 'classic', draftMapId, {
+                              teamASize: 10,
+                              teamBSize: 10,
+                              allowAi: true,
+                              startStyle: 'plane',
+                              startingArmor: 0,
+                            })
+                          }
+                          className="rounded-xl border border-sky-400/50 bg-sky-500/18 px-3 py-2 text-left hover:bg-sky-500/28 cursor-pointer"
+                        >
+                          <div className="text-xs font-bold text-white">10v10 (+AI Bù)</div>
+                          <div className="text-[10px] text-sky-200">Đủ 20 người cả Bot</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCreateParty('2v10', 'classic', draftMapId, {
+                              teamASize: 2,
+                              teamBSize: 10,
+                              allowAi: true,
+                              startStyle: 'arena',
+                              startingArmor: 2,
+                            })
+                          }
+                          className="rounded-xl border border-amber-400/50 bg-amber-500/18 px-3 py-2 text-left hover:bg-amber-500/28 cursor-pointer"
+                        >
+                          <div className="text-xs font-bold text-white">Thử Thách 2v10</div>
+                          <div className="text-[10px] text-amber-200">2 người chấp 10 địch</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCreateParty('5v5', 'classic', draftMapId, {
+                              teamASize: 5,
+                              teamBSize: 5,
+                              allowAi: true,
+                              startStyle: 'arena',
+                              startingArmor: 1,
+                            })
+                          }
+                          className="rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-left hover:border-amber-400/50 cursor-pointer"
+                        >
+                          <div className="text-xs font-bold text-white">Đấu Đội 5v5</div>
+                          <div className="text-[10px] text-slate-400">Đấu trường 5 vs 5</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCreateParty('squad', 'classic', draftMapId, {
+                              teamASize: 4,
+                              teamBSize: 4,
+                              allowAi: true,
+                              startStyle: 'arena',
+                              startingArmor: 1,
+                            })
+                          }
+                          className="rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-left hover:border-amber-400/50 cursor-pointer"
+                        >
+                          <div className="text-xs font-bold text-white">Đấu Đội 4v4</div>
+                          <div className="text-[10px] text-slate-400">Tử chiến 4 vs 4</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCreateParty('2v2', 'classic', draftMapId, {
+                              teamASize: 2,
+                              teamBSize: 2,
+                              allowAi: false,
+                              startStyle: 'arena',
+                              startingArmor: 2,
+                            })
+                          }
+                          className="rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-left hover:border-amber-400/50 cursor-pointer"
+                        >
+                          <div className="text-xs font-bold text-white">2v2 (Không AI)</div>
+                          <div className="text-[10px] text-slate-400">2 đấu 2 người thật</div>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Custom Configurator before creating */}
+                    <div className="border-t border-white/10 pt-3 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-slate-300">
+                          TÙY CHỈNH THÔNG SỐ PHÒNG RIÊNG
+                        </span>
+                        <span className="text-[11px] font-bold text-amber-400">
+                          {getTeamModeLabel(draftTeamMode, draftTeamA, draftTeamB)}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-6 gap-1">
+                        {(
+                          [
+                            { id: '2v2', label: '2v2' },
+                            { id: 'squad', label: '4v4' },
+                            { id: '5v5', label: '5v5' },
+                            { id: '10v10', label: '10v10' },
+                            { id: '2v10', label: '2v10' },
+                            { id: 'custom', label: 'Tự Chọn' },
+                          ] as { id: TeamMode; label: string }[]
+                        ).map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              setDraftTeamMode(m.id);
+                              if (m.id !== 'custom') {
+                                const sz = getPresetTeamSizes(m.id);
+                                setDraftTeamA(sz.teamASize);
+                                setDraftTeamB(sz.teamBSize);
+                              }
+                            }}
+                            className={`rounded-lg border py-1.5 text-[11px] font-bold cursor-pointer ${
+                              draftTeamMode === m.id
+                                ? 'border-sky-400 bg-sky-500/20 text-sky-300'
+                                : 'border-white/10 bg-white/5 text-slate-300'
+                            }`}
+                          >
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="flex items-center justify-between rounded-lg border border-sky-400/30 bg-sky-500/10 px-3 py-2">
+                          <span className="text-xs font-bold text-sky-300">Quân Đội A</span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDraftTeamMode('custom');
+                                setDraftTeamA((v) => Math.max(1, v - 1));
+                              }}
+                              className="h-6 w-6 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
+                            >
+                              -
+                            </button>
+                            <span className="w-6 text-center font-mono-hud text-sm font-bold text-white">
+                              {draftTeamA}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDraftTeamMode('custom');
+                                setDraftTeamA((v) => Math.min(10, v + 1));
+                              }}
+                              className="h-6 w-6 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
+                            >
+                              +
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between rounded-lg border border-rose-400/30 bg-rose-500/10 px-3 py-2">
+                          <span className="text-xs font-bold text-rose-300">Quân Đội B</span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDraftTeamMode('custom');
+                                setDraftTeamB((v) => Math.max(1, v - 1));
+                              }}
+                              className="h-6 w-6 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
+                            >
+                              -
+                            </button>
+                            <span className="w-6 text-center font-mono-hud text-sm font-bold text-white">
+                              {draftTeamB}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDraftTeamMode('custom');
+                                setDraftTeamB((v) => Math.min(10, v + 1));
+                              }}
+                              className="h-6 w-6 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
+                            >
+                              +
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setDraftAllowAi((v) => !v)}
+                          className={`rounded-lg border px-3 py-2 text-xs font-bold cursor-pointer ${
+                            !draftAllowAi
+                              ? 'border-rose-400 bg-rose-500/20 text-rose-200'
+                              : 'border-emerald-400 bg-emerald-500/15 text-emerald-300'
+                          }`}
+                        >
+                          {!draftAllowAi ? 'Không AI (Chỉ người thật)' : 'Có AI (Tự bù đủ quân)'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraftStartStyle((s) => (s === 'arena' ? 'plane' : 'arena'))
+                          }
+                          className="rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs font-bold text-slate-200 hover:border-amber-400/50 cursor-pointer"
+                        >
+                          {draftStartStyle === 'arena' ? 'Vào Đấu Trường Ngay' : 'Nhảy Dù Từ Máy Bay'}
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="flex items-center gap-1">
+                          {([0, 1, 2, 3] as const).map((lv) => (
+                            <button
+                              key={lv}
+                              type="button"
+                              onClick={() => setDraftStartingArmor(lv)}
+                              className={`flex-1 rounded-lg border py-1.5 text-[11px] font-bold cursor-pointer ${
+                                draftStartingArmor === lv
+                                  ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                                  : 'border-white/10 bg-white/5 text-slate-300'
+                              }`}
+                            >
+                              {lv === 0 ? 'Ko Giáp' : `Giáp ${lv}`}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setDraftQueueType('classic')}
+                            className={`flex-1 rounded-lg border py-1.5 text-[11px] font-bold cursor-pointer ${
+                              draftQueueType === 'classic'
+                                ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                                : 'border-white/10 bg-white/5 text-slate-300'
+                            }`}
+                          >
+                            Thường
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDraftQueueType('ranked')}
+                            className={`flex-1 rounded-lg border py-1.5 text-[11px] font-bold cursor-pointer ${
+                              draftQueueType === 'ranked'
+                                ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                                : 'border-white/10 bg-white/5 text-slate-300'
+                            }`}
+                          >
+                            Hạng
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {MAP_PRESETS.map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => setDraftMapId(m.id)}
+                            className={`rounded-lg border px-2 py-1.5 text-[11px] font-semibold truncate cursor-pointer ${
+                              draftMapId === m.id
+                                ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
+                                : 'border-white/10 bg-white/5 text-slate-300'
+                            }`}
+                          >
+                            {m.name}
+                          </button>
+                        ))}
+                      </div>
+
                       <button
                         type="button"
-                        onClick={() => onCreateParty('squad', 'classic', selectedMap)}
-                        className="rounded-xl bg-amber-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-amber-400 cursor-pointer whitespace-nowrap"
+                        onClick={() =>
+                          onCreateParty(draftTeamMode, draftQueueType, draftMapId, {
+                            teamASize: draftTeamA,
+                            teamBSize: draftTeamB,
+                            allowAi: draftAllowAi,
+                            startStyle: draftStartStyle,
+                            startingArmor: draftStartingArmor,
+                          })
+                        }
+                        className="w-full rounded-xl bg-amber-500 py-3 font-display text-sm font-bold text-slate-950 hover:bg-amber-400 cursor-pointer"
                       >
-                        Tạo Đội 4v4
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onCreateParty('10v10', 'classic', selectedMap)}
-                        className="rounded-xl bg-sky-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-sky-400 cursor-pointer whitespace-nowrap"
-                      >
-                        Tạo Đội 10v10
+                        TẠO PHÒNG {draftTeamA}v{draftTeamB}{' '}
+                        {draftAllowAi ? '(CÓ BÙ AI)' : '(KHÔNG AI)'}
                       </button>
                     </div>
                   </div>
 
-                  <div className="rounded-xl border border-white/12 bg-[#0B0E14] p-5 space-y-3">
-                    <h3 className="font-display text-base font-bold text-white">
-                      THAM GIA BẰNG MÃ PHÒNG
-                    </h3>
-                    <p className="text-xs text-slate-400">
-                      Nhập mã phòng đội từ bạn bè (ví dụ: FZ-1234) để vào chung tổ đội.
-                    </p>
+                  {/* Right: Join Room by Code */}
+                  <div className="lg:col-span-2 rounded-xl border border-white/12 bg-[#0B0E14] p-5 space-y-4">
+                    <div className="space-y-2">
+                      <h3 className="font-display text-base font-bold text-white">
+                        THAM GIA PHÒNG BẰNG MÃ
+                      </h3>
+                      <p className="text-xs text-slate-400">
+                        Nhập mã phòng (ví dụ: FZ-1234) để vào chung phòng với bạn bè và chọn phe Đội A hoặc Đội B.
+                      </p>
+                    </div>
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
@@ -629,189 +955,485 @@ export function SocialPanel({
                         type="submit"
                         className="rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-emerald-400 cursor-pointer whitespace-nowrap shrink-0"
                       >
-                        Vào Đội
+                        Vào Phòng
                       </button>
                     </form>
+
+                    <div className="rounded-xl border border-white/10 bg-[#111622]/80 p-3.5 text-xs text-slate-300 space-y-1.5">
+                      <div className="font-bold text-amber-300">Mẹo chơi nhiều người:</div>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        • Khi tắt AI, phòng sẽ chỉ dùng người thật — cần ít nhất 1 người ở Đội A và 1 người ở Đội B để bắt đầu trận.
+                      </p>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        • Bạn có thể chuyển phe qua lại giữa Đội A và Đội B hoặc mời người chơi đang online vào ngay trong phòng!
+                      </p>
+                    </div>
                   </div>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {/* Party Details & Controls */}
-                  <div className="rounded-xl border border-white/12 bg-[#0B0E14] p-4 space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <div className="text-[11px] text-slate-400">MÃ PHÒNG ĐỘI</div>
-                        <div className="font-display text-xl font-bold text-amber-400">{party.code}</div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => copyCode(party.code)}
-                          className="flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs text-slate-200 hover:border-amber-400/60 cursor-pointer"
-                        >
-                          {copiedText === party.code ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                          <span>{copiedText === party.code ? 'Đã chép' : 'Sao chép'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={onLeaveParty}
-                          className="rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-xs font-semibold text-red-300 hover:bg-red-500/20 cursor-pointer"
-                        >
-                          Rời Đội
-                        </button>
-                      </div>
-                    </div>
+                (() => {
+                  const isLeader = party.leaderUid === account.uid;
+                  const teamAMembers = party.members.filter((m) => (m.teamSide ?? 0) === 0);
+                  const teamBMembers = party.members.filter((m) => (m.teamSide ?? 0) === 1);
+                  const myMember = party.members.find((m) => m.uid === account.uid);
+                  const mySide = myMember?.teamSide ?? 0;
+                  const teamAAi = party.allowAi ? Math.max(0, party.teamASize - teamAMembers.length) : 0;
+                  const teamBAi = party.allowAi ? Math.max(0, party.teamBSize - teamBMembers.length) : 0;
+                  const cannotLaunchNoAi = !party.allowAi && (teamAMembers.length === 0 || teamBMembers.length === 0);
 
-                    {party.leaderUid === account.uid && (
-                      <div className="space-y-2 border-t border-white/10 pt-3">
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => onUpdatePartyConfig({ teamMode: 'squad' })}
-                            className={`rounded-lg border py-1.5 text-xs font-bold cursor-pointer ${
-                              party.teamMode === 'squad'
-                                ? 'border-sky-400 bg-sky-500/20 text-sky-300'
-                                : 'border-white/10 bg-white/5 text-slate-300'
-                            }`}
-                          >
-                            Đội 4v4
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onUpdatePartyConfig({ teamMode: '10v10' })}
-                            className={`rounded-lg border py-1.5 text-xs font-bold cursor-pointer ${
-                              party.teamMode === '10v10'
-                                ? 'border-sky-400 bg-sky-500/20 text-sky-300'
-                                : 'border-white/10 bg-white/5 text-slate-300'
-                            }`}
-                          >
-                            Đội 10v10
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => onUpdatePartyConfig({ queueType: 'classic' })}
-                            className={`rounded-lg border py-1.5 text-xs font-bold cursor-pointer ${
-                              party.queueType === 'classic'
-                                ? 'border-amber-400 bg-amber-500/20 text-amber-300'
-                                : 'border-white/10 bg-white/5 text-slate-300'
-                            }`}
-                          >
-                            Đấu Thường
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onUpdatePartyConfig({ queueType: 'ranked' })}
-                            className={`rounded-lg border py-1.5 text-xs font-bold cursor-pointer ${
-                              party.queueType === 'ranked'
-                                ? 'border-amber-400 bg-amber-500/20 text-amber-300'
-                                : 'border-white/10 bg-white/5 text-slate-300'
-                            }`}
-                          >
-                            Đấu Hạng
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-3 gap-1.5">
-                          {MAP_PRESETS.map((m) => (
+                  return (
+                    <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
+                      {/* Left: Room Info + Leader Custom Controls */}
+                      <div className="lg:col-span-2 rounded-xl border border-white/12 bg-[#0B0E14] p-4 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[11px] text-slate-400">
+                              PHÒNG {party.teamASize}v{party.teamBSize} ·{' '}
+                              <span className={party.allowAi ? 'text-emerald-300' : 'text-rose-300'}>
+                                {party.allowAi ? 'CÓ BÙ AI' : 'KHÔNG AI'}
+                              </span>
+                            </div>
+                            <div className="font-display text-xl font-bold text-amber-400">{party.code}</div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
                             <button
-                              key={m.id}
                               type="button"
-                              onClick={() => onUpdatePartyConfig({ mapId: m.id })}
-                              className={`rounded-lg border px-2 py-1.5 text-[11px] font-semibold truncate cursor-pointer ${
-                                party.mapId === m.id
-                                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
-                                  : 'border-white/10 bg-white/5 text-slate-300'
+                              onClick={() => copyCode(party.code)}
+                              className="flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs text-slate-200 hover:border-amber-400/60 cursor-pointer"
+                            >
+                              {copiedText === party.code ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                              <span>{copiedText === party.code ? 'Đã chép' : 'Chép'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onLeaveParty}
+                              className="rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-xs font-semibold text-red-300 hover:bg-red-500/20 cursor-pointer"
+                            >
+                              Rời
+                            </button>
+                          </div>
+                        </div>
+
+                        {isLeader ? (
+                          <div className="space-y-2.5 border-t border-white/10 pt-3">
+                            <div className="grid grid-cols-6 gap-1">
+                              {(
+                                [
+                                  { id: '2v2', label: '2v2' },
+                                  { id: 'squad', label: '4v4' },
+                                  { id: '5v5', label: '5v5' },
+                                  { id: '10v10', label: '10v10' },
+                                  { id: '2v10', label: '2v10' },
+                                  { id: 'custom', label: 'Tự' },
+                                ] as { id: TeamMode; label: string }[]
+                              ).map((m) => (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() => onUpdatePartyConfig({ teamMode: m.id })}
+                                  className={`rounded-lg border py-1 text-[11px] font-bold cursor-pointer ${
+                                    party.teamMode === m.id
+                                      ? 'border-sky-400 bg-sky-500/20 text-sky-300'
+                                      : 'border-white/10 bg-white/5 text-slate-300'
+                                  }`}
+                                >
+                                  {m.label}
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <div className="flex items-center justify-between rounded-lg border border-sky-400/30 bg-sky-500/10 px-2.5 py-1.5">
+                                <span className="text-[11px] font-bold text-sky-300">Đội A</span>
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdatePartyConfig({
+                                        teamMode: 'custom',
+                                        teamASize: Math.max(1, party.teamASize - 1),
+                                        teamBSize: party.teamBSize,
+                                      })
+                                    }
+                                    className="h-5 w-5 rounded bg-white/10 text-xs font-bold text-white cursor-pointer"
+                                  >
+                                    -
+                                  </button>
+                                  <span className="w-5 text-center font-mono-hud text-xs font-bold text-white">
+                                    {party.teamASize}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdatePartyConfig({
+                                        teamMode: 'custom',
+                                        teamASize: Math.min(10, party.teamASize + 1),
+                                        teamBSize: party.teamBSize,
+                                      })
+                                    }
+                                    className="h-5 w-5 rounded bg-white/10 text-xs font-bold text-white cursor-pointer"
+                                  >
+                                    +
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-between rounded-lg border border-rose-400/30 bg-rose-500/10 px-2.5 py-1.5">
+                                <span className="text-[11px] font-bold text-rose-300">Đội B</span>
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdatePartyConfig({
+                                        teamMode: 'custom',
+                                        teamASize: party.teamASize,
+                                        teamBSize: Math.max(1, party.teamBSize - 1),
+                                      })
+                                    }
+                                    className="h-5 w-5 rounded bg-white/10 text-xs font-bold text-white cursor-pointer"
+                                  >
+                                    -
+                                  </button>
+                                  <span className="w-5 text-center font-mono-hud text-xs font-bold text-white">
+                                    {party.teamBSize}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdatePartyConfig({
+                                        teamMode: 'custom',
+                                        teamASize: party.teamASize,
+                                        teamBSize: Math.min(10, party.teamBSize + 1),
+                                      })
+                                    }
+                                    className="h-5 w-5 rounded bg-white/10 text-xs font-bold text-white cursor-pointer"
+                                  >
+                                    +
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => onUpdatePartyConfig({ allowAi: !party.allowAi })}
+                                className={`rounded-lg border py-1.5 text-[11px] font-bold cursor-pointer ${
+                                  !party.allowAi
+                                    ? 'border-rose-400 bg-rose-500/20 text-rose-200'
+                                    : 'border-emerald-400 bg-emerald-500/15 text-emerald-300'
+                                }`}
+                              >
+                                {!party.allowAi ? 'Không AI (0 Bot)' : 'Bù AI Đủ Quân'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdatePartyConfig({
+                                    startStyle: party.startStyle === 'arena' ? 'plane' : 'arena',
+                                  })
+                                }
+                                className="rounded-lg border border-white/15 bg-white/5 py-1.5 text-[11px] font-bold text-slate-200 cursor-pointer"
+                              >
+                                {party.startStyle === 'arena' ? 'Đấu Trường' : 'Nhảy Dù'}
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-4 gap-1">
+                              {([0, 1, 2, 3] as const).map((lv) => (
+                                <button
+                                  key={lv}
+                                  type="button"
+                                  onClick={() => onUpdatePartyConfig({ startingArmor: lv })}
+                                  className={`rounded-lg border py-1 text-[10px] font-bold cursor-pointer ${
+                                    party.startingArmor === lv
+                                      ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                                      : 'border-white/10 bg-white/5 text-slate-300'
+                                  }`}
+                                >
+                                  {lv === 0 ? 'Ko Giáp' : `Giáp Lv.${lv}`}
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => onUpdatePartyConfig({ queueType: 'classic' })}
+                                className={`rounded-lg border py-1 text-[11px] font-bold cursor-pointer ${
+                                  party.queueType === 'classic'
+                                    ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                                    : 'border-white/10 bg-white/5 text-slate-300'
+                                }`}
+                              >
+                                Đấu Thường
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onUpdatePartyConfig({ queueType: 'ranked' })}
+                                className={`rounded-lg border py-1 text-[11px] font-bold cursor-pointer ${
+                                  party.queueType === 'ranked'
+                                    ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                                    : 'border-white/10 bg-white/5 text-slate-300'
+                                }`}
+                              >
+                                Đấu Hạng
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-3 gap-1">
+                              {MAP_PRESETS.map((m) => (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() => onUpdatePartyConfig({ mapId: m.id })}
+                                  className={`rounded-lg border px-1.5 py-1 text-[10px] font-semibold truncate cursor-pointer ${
+                                    party.mapId === m.id
+                                      ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
+                                      : 'border-white/10 bg-white/5 text-slate-300'
+                                  }`}
+                                >
+                                  {m.name}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="rounded-lg border border-white/10 bg-white/5 p-2.5 text-[11px] text-slate-300 space-y-1">
+                            <div>
+                              Chế độ:{' '}
+                              <span className="font-bold text-white">
+                                {party.teamASize}v{party.teamBSize} ({party.allowAi ? 'Có bù AI' : 'Không AI'})
+                              </span>
+                            </div>
+                            <div>
+                              Kiểu vào:{' '}
+                              <span className="font-bold text-amber-300">
+                                {party.startStyle === 'arena' ? 'Đấu Trường' : 'Nhảy Dù'}
+                              </span>{' '}
+                              · Giáp Lv.{party.startingArmor}
+                            </div>
+                          </div>
+                        )}
+
+                        {isLeader ? (
+                          <div className="space-y-1.5">
+                            <button
+                              type="button"
+                              onClick={onLaunchPartyMatch}
+                              disabled={cannotLaunchNoAi}
+                              className={`w-full rounded-xl py-3 font-display text-sm font-bold cursor-pointer ${
+                                cannotLaunchNoAi
+                                  ? 'bg-slate-700 text-slate-400 cursor-not-allowed'
+                                  : 'bg-amber-500 text-slate-950 hover:bg-amber-400'
                               }`}
                             >
-                              {m.name}
+                              {party.allowAi
+                                ? `BẮT ĐẦU ${party.teamASize}v${party.teamBSize} (+${teamAAi + teamBAi} AI)`
+                                : `BẮT ĐẦU ${party.teamASize}v${party.teamBSize} (KHÔNG AI)`}
                             </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="space-y-1.5 border-t border-white/10 pt-3">
-                      <div className="text-xs font-bold text-slate-300">
-                        THÀNH VIÊN ({party.members.length}) · SẼ BÙ AI NẾU THIẾU
-                      </div>
-                      {party.members.map((m) => (
-                        <div
-                          key={m.uid}
-                          className="flex items-center justify-between rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-xs"
-                        >
-                          <span className="font-bold text-white truncate">
-                            {m.displayName} <span className="text-amber-400 font-mono-hud">#{m.tag}</span>
-                          </span>
-                          <span className="text-[11px] text-sky-300 shrink-0">
-                            {m.uid === party.leaderUid ? 'Đội Trưởng' : 'Thành Viên'}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-
-                    {party.leaderUid === account.uid ? (
-                      <button
-                        type="button"
-                        onClick={onLaunchPartyMatch}
-                        className="w-full rounded-xl bg-amber-500 py-3 font-display text-sm font-bold text-slate-950 hover:bg-amber-400 cursor-pointer"
-                      >
-                        BẮT ĐẦU TÌM TRẬN (TỰ BÙ AI KHI THIẾU)
-                      </button>
-                    ) : (
-                      <div className="rounded-xl border border-white/10 bg-white/5 py-2.5 text-center text-xs text-slate-300">
-                        Đang chờ Đội Trưởng bắt đầu trận đấu...
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Party Chat */}
-                  <div className="flex flex-col rounded-xl border border-white/12 bg-[#0B0E14] h-[340px] overflow-hidden">
-                    <div className="border-b border-white/10 px-4 py-2.5 text-xs font-bold text-white">
-                      Trò Chuyện Tổ Đội
-                    </div>
-                    <div className="flex-1 overflow-y-auto p-3 space-y-2">
-                      {party.messages.length === 0 ? (
-                        <div className="text-center text-xs text-slate-500 mt-8">
-                          Nhắn tin chiến thuật cho đồng đội tại đây...
-                        </div>
-                      ) : (
-                        party.messages.map((msg) => (
-                          <div key={msg.id} className="text-xs">
-                            <span className="font-bold text-amber-400">{msg.senderName}: </span>
-                            <span className="text-slate-200">{msg.text}</span>
+                            {cannotLaunchNoAi && (
+                              <div className="text-center text-[11px] text-rose-300">
+                                Cần ít nhất 1 người ở Đội A và 1 người ở Đội B để đấu Không AI!
+                              </div>
+                            )}
                           </div>
-                        ))
-                      )}
+                        ) : (
+                          <div className="rounded-xl border border-white/10 bg-white/5 py-2.5 text-center text-xs text-slate-300">
+                            Đang chờ Chủ Phòng bắt đầu trận...
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Right: 2-Team Roster (Đội A vs Đội B) + Invites + Room Chat */}
+                      <div className="lg:col-span-3 space-y-3">
+                        <div className="grid grid-cols-2 gap-3">
+                          {/* Team A Column */}
+                          <div className="rounded-xl border border-sky-400/35 bg-[#0B0E14] p-3 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <div>
+                                <div className="text-xs font-bold text-sky-300">
+                                  ĐỘI A ({teamAMembers.length}/{party.teamASize})
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  {party.allowAi ? `+${teamAAi} AI bù thiếu` : 'Chỉ người thật'}
+                                </div>
+                              </div>
+                              {mySide !== 0 && teamAMembers.length < party.teamASize && (
+                                <button
+                                  type="button"
+                                  onClick={() => onSwitchPartyTeam(0)}
+                                  className="rounded-lg bg-sky-500 px-2 py-1 text-[10px] font-bold text-slate-950 hover:bg-sky-400 cursor-pointer"
+                                >
+                                  Vào Đội A
+                                </button>
+                              )}
+                            </div>
+                            <div className="space-y-1 max-h-36 overflow-y-auto">
+                              {teamAMembers.length === 0 ? (
+                                <div className="rounded-lg border border-dashed border-white/10 py-3 text-center text-[11px] text-slate-500">
+                                  Trống
+                                </div>
+                              ) : (
+                                teamAMembers.map((m) => (
+                                  <div
+                                    key={m.uid}
+                                    className="flex items-center justify-between gap-1 rounded-lg border border-sky-400/20 bg-sky-500/8 px-2.5 py-1.5 text-[11px]"
+                                  >
+                                    <span className="truncate font-bold text-white">
+                                      {m.displayName}
+                                      {m.uid === party.leaderUid ? ' ★' : ''}
+                                    </span>
+                                    {isLeader && teamBMembers.length < party.teamBSize && (
+                                      <button
+                                        type="button"
+                                        title="Chuyển sang Đội B"
+                                        onClick={() => onSwitchPartyTeam(1, m.uid)}
+                                        className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-200 hover:bg-rose-500/40 cursor-pointer shrink-0"
+                                      >
+                                        → B
+                                      </button>
+                                    )}
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Team B Column */}
+                          <div className="rounded-xl border border-rose-400/35 bg-[#0B0E14] p-3 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <div>
+                                <div className="text-xs font-bold text-rose-300">
+                                  ĐỘI B ({teamBMembers.length}/{party.teamBSize})
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  {party.allowAi ? `+${teamBAi} AI bù thiếu` : 'Chỉ người thật'}
+                                </div>
+                              </div>
+                              {mySide !== 1 && teamBMembers.length < party.teamBSize && (
+                                <button
+                                  type="button"
+                                  onClick={() => onSwitchPartyTeam(1)}
+                                  className="rounded-lg bg-rose-500 px-2 py-1 text-[10px] font-bold text-white hover:bg-rose-400 cursor-pointer"
+                                >
+                                  Vào Đội B
+                                </button>
+                              )}
+                            </div>
+                            <div className="space-y-1 max-h-36 overflow-y-auto">
+                              {teamBMembers.length === 0 ? (
+                                <div className="rounded-lg border border-dashed border-white/10 py-3 text-center text-[11px] text-slate-500">
+                                  Trống
+                                </div>
+                              ) : (
+                                teamBMembers.map((m) => (
+                                  <div
+                                    key={m.uid}
+                                    className="flex items-center justify-between gap-1 rounded-lg border border-rose-400/20 bg-rose-500/8 px-2.5 py-1.5 text-[11px]"
+                                  >
+                                    <span className="truncate font-bold text-white">
+                                      {m.displayName}
+                                      {m.uid === party.leaderUid ? ' ★' : ''}
+                                    </span>
+                                    {isLeader && teamAMembers.length < party.teamASize && (
+                                      <button
+                                        type="button"
+                                        title="Chuyển sang Đội A"
+                                        onClick={() => onSwitchPartyTeam(0, m.uid)}
+                                        className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-200 hover:bg-sky-500/40 cursor-pointer shrink-0"
+                                      >
+                                        A ←
+                                      </button>
+                                    )}
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Quick Invite Online Players inside room */}
+                        {onlineUsers.filter(
+                          (u) => u.uid !== account.uid && !party.members.some((m) => m.uid === u.uid)
+                        ).length > 0 && (
+                          <div className="rounded-xl border border-white/10 bg-[#0B0E14] px-3 py-2">
+                            <div className="mb-1.5 text-[10px] font-bold text-sky-300">
+                              MỜI NHANH NGƯỜI CHƠI ONLINE VÀO PHÒNG
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {onlineUsers
+                                .filter(
+                                  (u) => u.uid !== account.uid && !party.members.some((m) => m.uid === u.uid)
+                                )
+                                .slice(0, 8)
+                                .map((u) => (
+                                  <button
+                                    key={u.uid}
+                                    type="button"
+                                    onClick={() => onInviteToParty(u.uid)}
+                                    className="flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/12 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+                                  >
+                                    <UserPlus className="h-3 w-3" />
+                                    <span>{u.displayName}</span>
+                                  </button>
+                                ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Room Chat */}
+                        <div className="flex flex-col rounded-xl border border-white/12 bg-[#0B0E14] h-[185px] overflow-hidden">
+                          <div className="border-b border-white/10 px-3 py-2 text-[11px] font-bold text-white">
+                            Trò Chuyện Phòng
+                          </div>
+                          <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
+                            {party.messages.length === 0 ? (
+                              <div className="text-center text-[11px] text-slate-500 mt-4">
+                                Nhắn tin hoặc chia phe Đội A / Đội B tại đây...
+                              </div>
+                            ) : (
+                              party.messages.map((msg) => (
+                                <div key={msg.id} className="text-xs">
+                                  <span className="font-bold text-amber-400">{msg.senderName}: </span>
+                                  <span className="text-slate-200">{msg.text}</span>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              if (!partyChatInput.trim()) return;
+                              onSendPartyChat(partyChatInput);
+                              setPartyChatInput('');
+                            }}
+                            className="flex gap-2 border-t border-white/10 p-2"
+                          >
+                            <input
+                              type="text"
+                              maxLength={240}
+                              value={partyChatInput}
+                              onChange={(e) => setPartyChatInput(e.target.value)}
+                              placeholder="Nhắn tin phòng..."
+                              className="flex-1 rounded-lg border border-white/15 bg-[#111622] px-3 py-1.5 text-xs text-white outline-none focus:border-amber-400"
+                            />
+                            <button
+                              type="submit"
+                              className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400 cursor-pointer"
+                            >
+                              Gửi
+                            </button>
+                          </form>
+                        </div>
+                      </div>
                     </div>
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (!partyChatInput.trim()) return;
-                        onSendPartyChat(partyChatInput);
-                        setPartyChatInput('');
-                      }}
-                      className="flex gap-2 border-t border-white/10 p-2.5"
-                    >
-                      <input
-                        type="text"
-                        maxLength={240}
-                        value={partyChatInput}
-                        onChange={(e) => setPartyChatInput(e.target.value)}
-                        placeholder="Nhắn tin đội..."
-                        className="flex-1 rounded-lg border border-white/15 bg-[#111622] px-3 py-1.5 text-xs text-white outline-none focus:border-amber-400"
-                      />
-                      <button
-                        type="submit"
-                        className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400 cursor-pointer"
-                      >
-                        Gửi
-                      </button>
-                    </form>
-                  </div>
-                </div>
+                  );
+                })()
               )}
             </div>
           )}

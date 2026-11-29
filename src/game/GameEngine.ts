@@ -23,13 +23,17 @@ import {
   CharacterSkinId,
   computeRankDelta,
   createDefaultWeaponLevels,
+  CustomMatchConfig,
   FloatingDamage,
   GamePhase,
   GameSettings,
+  getPresetTeamSizes,
+  getTeamModeLabel,
   getWeaponInspectLabel,
   getWeaponLevelDamageMult,
   getWeaponLevelReloadMult,
   HudSnapshot,
+  isTwoTeamGameMode,
   KillFeedItem,
   loadGameSettings,
   loadRankPoints,
@@ -37,6 +41,7 @@ import {
   MAP_PRESETS,
   MapId,
   MATCH_SHOP_ITEMS,
+  MatchStartStyle,
   MAX_WEAPON_LEVEL,
   MinimapBlip,
   QueueType,
@@ -58,6 +63,14 @@ export interface OnlineMatchStartConfig {
   queueType: QueueType;
   mapId: MapId;
   isDuel: boolean;
+  isCustomRoom?: boolean;
+  teamASize?: number;
+  teamBSize?: number;
+  allyAiCount?: number;
+  enemyAiCount?: number;
+  allowAi?: boolean;
+  startStyle?: MatchStartStyle;
+  startingArmor?: 0 | 1 | 2 | 3;
   localUid: string;
   localTeamId: number;
   aiBotCount: number;
@@ -242,6 +255,13 @@ export class GameEngine {
   private mapId: MapId = 'bermuda';
   private cameraMode: CameraMode = 'fpp';
   private teamMode: TeamMode = '10v10';
+  private customConfig: CustomMatchConfig = {
+    teamASize: 2,
+    teamBSize: 10,
+    allowAi: true,
+    startStyle: 'plane',
+    startingArmor: 0,
+  };
   private queueType: QueueType = 'classic';
   private selectedCharId: CharacterId = 'striker';
   private charSkinId: CharacterSkinId = 'default';
@@ -254,6 +274,9 @@ export class GameEngine {
   private rankFinalized = false;
   private isOnlineMatch = false;
   private isDuelMatch = false;
+  private isCustomRoomMatch = false;
+  private activeTeamASize = 10;
+  private activeTeamBSize = 10;
   private localUid = 'local';
   private onlineHumanCount = 1;
   private aiBotCount = 19;
@@ -544,6 +567,7 @@ export class GameEngine {
   public setMatchConfig(config: {
     mapId?: MapId;
     teamMode?: TeamMode;
+    customConfig?: CustomMatchConfig;
     queueType?: QueueType;
     charSkinId?: CharacterSkinId;
     weaponSkinId?: WeaponSkinId;
@@ -563,6 +587,12 @@ export class GameEngine {
     if (config.teamMode && config.teamMode !== this.teamMode) {
       this.teamMode = config.teamMode;
       visualChanged = true;
+    }
+    if (config.customConfig) {
+      this.customConfig = { ...config.customConfig };
+      if (this.teamMode === 'custom') {
+        visualChanged = true;
+      }
     }
     if (config.queueType) this.queueType = config.queueType;
     if (config.charSkinId && config.charSkinId !== this.charSkinId) {
@@ -590,6 +620,10 @@ export class GameEngine {
       this.equipWeaponVisual(this.getActiveWeaponId() || 'karambit');
     }
     this.emitHud();
+  }
+
+  private isTwoTeamMode(): boolean {
+    return this.isCustomRoomMatch || isTwoTeamGameMode(this.teamMode);
   }
 
   public setSettings(next: GameSettings) {
@@ -706,8 +740,9 @@ export class GameEngine {
     this.zoneMesh.visible = false;
     this.planeGroup.visible = false;
 
-    if (this.teamMode === 'squad' || this.teamMode === '10v10') {
-      const lobbyCount = this.teamMode === '10v10' ? 9 : 3;
+    if (this.teamMode !== 'solo') {
+      const sizes = getPresetTeamSizes(this.teamMode, this.customConfig);
+      const lobbyCount = Math.max(0, Math.min(9, sizes.teamASize - 1));
       const lobbyWeapons: WeaponId[] = ['scar', 'groza', 'mp40', 'ak47', 'vector', 'm1887', 'minigun', 'awm', 'm1014'];
       for (let idx = 0; idx < lobbyCount; idx++) {
         const [ox, oz] = SQUAD_WING_OFFSETS[idx];
@@ -730,10 +765,20 @@ export class GameEngine {
   public startMatch() {
     this.isOnlineMatch = false;
     this.isDuelMatch = false;
+    this.isCustomRoomMatch = false;
     this.onlineCallbacks = null;
     this.onlineHumanCount = 1;
-    this.aiBotCount = 19;
-    this.startMatchInternal(19, null);
+    const sizes = getPresetTeamSizes(this.teamMode, this.customConfig);
+    this.activeTeamASize = sizes.teamASize;
+    this.activeTeamBSize = sizes.teamBSize;
+    const botCount =
+      this.teamMode === 'solo'
+        ? 19
+        : this.teamMode === 'squad'
+        ? 19
+        : Math.max(1, sizes.teamASize - 1 + sizes.teamBSize);
+    this.aiBotCount = botCount;
+    this.startMatchInternal(botCount, null);
   }
 
   public startOnlineMatch(config: OnlineMatchStartConfig, callbacks: OnlineMatchCallbacks) {
@@ -744,6 +789,10 @@ export class GameEngine {
     this.queueType = config.queueType;
     this.isOnlineMatch = true;
     this.isDuelMatch = config.isDuel;
+    this.isCustomRoomMatch = Boolean(config.isCustomRoom);
+    const fallbackSizes = getPresetTeamSizes(config.teamMode, this.customConfig);
+    this.activeTeamASize = config.teamASize ?? fallbackSizes.teamASize;
+    this.activeTeamBSize = config.teamBSize ?? fallbackSizes.teamBSize;
     this.localUid = config.localUid;
     this.onlineCallbacks = callbacks;
     this.onlineHumanCount = config.humans.length;
@@ -759,10 +808,11 @@ export class GameEngine {
     this.maxHp = 200 + preset.maxHpBonus;
     this.hp = this.maxHp;
     this.ep = 40;
-    this.vestLevel = onlineConfig?.isDuel ? 2 : 0;
-    this.vestDurability = onlineConfig?.isDuel ? 140 : 0;
-    this.helmetLevel = onlineConfig?.isDuel ? 2 : 0;
-    this.helmetDurability = onlineConfig?.isDuel ? 110 : 0;
+    const armorLv = onlineConfig?.startingArmor ?? (onlineConfig?.isDuel ? 2 : 0);
+    this.vestLevel = armorLv;
+    this.vestDurability = armorLv === 3 ? 200 : armorLv === 2 ? 140 : armorLv === 1 ? 80 : 0;
+    this.helmetLevel = armorLv;
+    this.helmetDurability = armorLv === 3 ? 160 : armorLv === 2 ? 110 : armorLv === 1 ? 65 : 0;
     this.medkits = this.selectedCharId === 'medic' ? 4 : 2;
     this.glooWalls = 2;
     this.grenades = this.infiniteGrenades ? 999 : 2;
@@ -774,7 +824,7 @@ export class GameEngine {
     this.eliminatedBy = null;
     this.placement = onlineConfig?.isDuel
       ? 2
-      : this.teamMode === '10v10'
+      : this.isTwoTeamMode()
       ? 2
       : this.teamMode === 'squad'
       ? 5
@@ -813,16 +863,18 @@ export class GameEngine {
     this.playerRig.helmetMesh.visible = this.helmetLevel > 0;
     this.equipWeaponVisual('karambit');
 
+    const isArenaStart = Boolean(onlineConfig?.isDuel || onlineConfig?.startStyle === 'arena');
+
     // Zone reset
     this.zonePhase = 0;
     this.zoneTimer = ZONE_PHASES[0].waitSeconds;
     this.zoneShrinking = false;
     this.zoneCenter.set(0, 0);
-    this.zoneRadius = onlineConfig?.isDuel ? 82 : 150;
+    this.zoneRadius = onlineConfig?.isDuel ? 82 : isArenaStart ? 105 : 150;
     this.startZoneCenter.set(0, 0);
     this.startZoneRadius = this.zoneRadius;
     this.nextZoneCenter.set(THREE.MathUtils.randFloat(-26, 26), THREE.MathUtils.randFloat(-26, 26));
-    this.nextZoneRadius = onlineConfig?.isDuel ? 34 : ZONE_PHASES[0].targetRadius;
+    this.nextZoneRadius = onlineConfig?.isDuel ? 34 : isArenaStart ? 42 : ZONE_PHASES[0].targetRadius;
     this.zoneMesh.visible = true;
     this.updateZoneMesh();
 
@@ -834,21 +886,48 @@ export class GameEngine {
       }
     }
 
-    // Spawn island loot & AI bots (0 bots in 1v1 duels)
+    // Spawn island loot & AI bots (0 bots in 1v1 duels or no-AI custom rooms)
     this.spawnIslandLoot();
+    const sizes = getPresetTeamSizes(this.teamMode, this.customConfig);
+    const localAllyHumans = onlineConfig
+      ? onlineConfig.humans.filter((h) => h.uid !== onlineConfig.localUid && h.teamId === onlineConfig.localTeamId).length
+      : 0;
+    const allyAiCount =
+      onlineConfig?.allyAiCount !== undefined
+        ? onlineConfig.allyAiCount
+        : this.teamMode === 'solo'
+        ? 0
+        : this.teamMode === 'squad'
+        ? Math.max(0, Math.min(botCount, 3 - localAllyHumans))
+        : Math.max(0, Math.min(botCount, sizes.teamASize - 1 - localAllyHumans));
+    const enemyAiCount =
+      onlineConfig?.enemyAiCount !== undefined
+        ? onlineConfig.enemyAiCount
+        : Math.max(0, botCount - allyAiCount);
+
     if (botCount > 0) {
-      const humanAllies = onlineConfig
-        ? onlineConfig.humans.filter((h) => h.uid !== onlineConfig.localUid && h.teamId === onlineConfig.localTeamId).length
-        : 0;
-      this.spawnBots(botCount, humanAllies);
+      this.spawnBots(botCount, allyAiCount, enemyAiCount, isArenaStart);
     }
 
-    if (onlineConfig?.isDuel) {
-      // 1v1 Friend Duel starts immediately on opposite sides of the central arena
+    if (isArenaStart && onlineConfig) {
       const localSeed = onlineConfig.humans.find((h) => h.uid === onlineConfig.localUid);
-      const isFirst = (localSeed?.spawnIndex ?? 0) === 0;
-      const sx = isFirst ? -24 : 24;
-      const sz = isFirst ? -6 : 6;
+      const localTeam = onlineConfig.localTeamId;
+      const sideSlot = onlineConfig.humans
+        .filter((h) => h.teamId === localTeam)
+        .findIndex((h) => h.uid === onlineConfig.localUid);
+      const slot = Math.max(0, sideSlot);
+      const sx = onlineConfig.isDuel
+        ? (localSeed?.spawnIndex ?? 0) === 0
+          ? -24
+          : 24
+        : localTeam === 0
+        ? -34 - (slot % 2) * 3.5
+        : 34 + (slot % 2) * 3.5;
+      const sz = onlineConfig.isDuel
+        ? (localSeed?.spawnIndex ?? 0) === 0
+          ? -6
+          : 6
+        : (slot - 2) * 3.8;
       const sy = groundHeightAt(sx, sz, this.mapId);
       this.playerPos.set(sx, sy, sz);
       this.playerVelY = 0;
@@ -858,7 +937,12 @@ export class GameEngine {
       this.planeGroup.visible = false;
       this.playerRig.parachuteGroup.visible = false;
       this.phase = 'combat';
-      this.setAnnouncement('SOLO 1V1 VỚI BẠN — CHIẾN ĐẤU NGAY!');
+      const title = onlineConfig.isDuel
+        ? 'SOLO 1V1 VỚI BẠN — CHIẾN ĐẤU NGAY!'
+        : `${getTeamModeLabel(this.teamMode, this.activeTeamASize, this.activeTeamBSize).toUpperCase()} (${
+            onlineConfig.aiBotCount === 0 ? 'KHÔNG AI' : `${onlineConfig.humans.length} NGƯỜI + ${onlineConfig.aiBotCount} AI`
+          }) — CHIẾN ĐẤU NGAY!`;
+      this.setAnnouncement(title);
       this.requestPointerLock();
       this.emitHud();
       return;
@@ -876,9 +960,13 @@ export class GameEngine {
     this.planeGroup.visible = true;
     this.playerRig.root.visible = false;
 
-    const modeTag = this.teamMode === '10v10' ? 'ĐẤU ĐỘI 10V10' : this.teamMode === 'squad' ? 'ĐẤU ĐỘI 4V4' : 'ĐẤU ĐƠN';
+    const modeTag = getTeamModeLabel(this.teamMode, this.activeTeamASize, this.activeTeamBSize).toUpperCase();
     const rankTag = this.queueType === 'ranked' ? ' · ĐẤU HẠNG' : '';
-    const onlineTag = onlineConfig ? ` · ONLINE (${onlineConfig.humans.length} NGƯỜI + ${onlineConfig.aiBotCount} AI)` : '';
+    const onlineTag = onlineConfig
+      ? onlineConfig.aiBotCount === 0
+        ? ` · ${onlineConfig.humans.length} NGƯỜI (KHÔNG AI)`
+        : ` · ONLINE (${onlineConfig.humans.length} NGƯỜI + ${onlineConfig.aiBotCount} AI)`
+      : '';
     this.setAnnouncement(`${modeTag}${rankTag}${onlineTag} — NHẤN SPACE ĐỂ NHẢY DÙ!`);
     this.emitHud();
   }
@@ -1512,8 +1600,8 @@ export class GameEngine {
     const nameplate = createPlayerNameplateSprite(seed.displayName, isAlly);
     rig.root.add(nameplate);
 
-    const sx = seed.spawnIndex === 0 ? -24 : seed.spawnIndex === 1 ? 24 : (seed.spawnIndex - 1) * 5;
-    const sz = seed.spawnIndex === 0 ? -6 : seed.spawnIndex === 1 ? 6 : 12;
+    const sx = seed.teamId === 0 ? -34 - (seed.spawnIndex % 3) * 3 : 34 + (seed.spawnIndex % 3) * 3;
+    const sz = ((seed.spawnIndex % 6) - 2.5) * 3.8;
     const sy = groundHeightAt(sx, sz, this.mapId);
     rig.root.position.set(sx, sy, sz);
     rig.headHitMesh.userData = { entityId: seed.uid, remoteUid: seed.uid, hitbox: 'head' };
@@ -1542,44 +1630,44 @@ export class GameEngine {
     });
   }
 
-  private spawnBots(count: number, humanAllies = 0) {
+  private spawnBots(count: number, allyAiCount = 0, enemyAiCount?: number, arenaStart = false) {
     const botWeapons: WeaponId[] = ['scar', 'ak47', 'groza', 'm4a1', 'famas', 'woodpecker', 'mp40', 'vector', 'ump', 'p90', 'thompson', 'm1887', 'spas12', 'minigun', 'desert_eagle'];
     const suitColors = [0x334155, 0x3f3f46, 0x1e3a5f, 0x4c1d95, 0x365314, 0x7f1d1d];
     const accentColors = [0xef4444, 0xf97316, 0x14b8a6, 0xa855f7, 0xeab308];
     const teammateWeapons: WeaponId[] = ['scar', 'groza', 'm4a1', 'famas', 'mp40', 'ak47', 'vector', 'thompson', 'barrett'];
-    const targetTeamAllies = this.teamMode === '10v10' ? 9 : this.teamMode === 'squad' ? 3 : 0;
-    const teammateCount = Math.max(0, Math.min(count, targetTeamAllies - humanAllies));
+    const twoTeam = this.isTwoTeamMode();
+    const teammateCount = Math.max(0, Math.min(count, allyAiCount));
+    const totalToSpawn = enemyAiCount !== undefined ? Math.min(count, teammateCount + Math.max(0, enemyAiCount)) : count;
 
-    // Precompute shared drop anchors and synchronized altitudes per enemy team in 10v10 / 4v4
+    // Precompute shared drop anchors and synchronized altitudes per enemy team
     const teamAnchors = new Map<number, { x: number; z: number; startY: number; yaw: number }>();
     const teamMemberCounts = new Map<number, number>();
-    if (this.teamMode === '10v10' || this.teamMode === 'squad') {
+    if (twoTeam || this.teamMode === 'squad') {
       const baseAngle = Math.random() * Math.PI * 2;
-      const numEnemyTeams = this.teamMode === '10v10' ? 1 : 4;
+      const numEnemyTeams = twoTeam ? 1 : 4;
       for (let t = 1; t <= numEnemyTeams; t++) {
-        const ang =
-          this.teamMode === '10v10'
-            ? baseAngle
-            : baseAngle + ((t - 1) / numEnemyTeams) * Math.PI * 2 + (Math.random() - 0.5) * 0.45;
-        const dist = this.teamMode === '10v10' ? 54 + Math.random() * 24 : 48 + Math.random() * 34;
+        const ang = twoTeam
+          ? baseAngle
+          : baseAngle + ((t - 1) / numEnemyTeams) * Math.PI * 2 + (Math.random() - 0.5) * 0.45;
+        const dist = twoTeam ? 54 + Math.random() * 24 : 48 + Math.random() * 34;
         teamAnchors.set(t, {
-          x: Math.cos(ang) * dist,
-          z: Math.sin(ang) * dist,
+          x: arenaStart ? 34 : Math.cos(ang) * dist,
+          z: arenaStart ? 0 : Math.sin(ang) * dist,
           startY: 36 + (t % 3) * 2.5,
-          yaw: ang + Math.PI,
+          yaw: arenaStart ? -Math.PI / 2 : ang + Math.PI,
         });
       }
     }
 
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < totalToSpawn; i++) {
       const isTeammate = i < teammateCount;
       let teamId = i + 1;
       if (isTeammate) {
         teamId = 0;
-      } else if (this.teamMode === '10v10') {
-        teamId = 1; // All 10 enemies belong to the opposing Team 1
+      } else if (twoTeam) {
+        teamId = 1;
       } else if (this.teamMode === 'squad') {
-        teamId = Math.floor((i - 3) / 4) + 1;
+        teamId = Math.floor((i - teammateCount) / 4) + 1;
       }
 
       const teamSlot = teamMemberCounts.get(teamId) ?? 0;
@@ -1593,13 +1681,18 @@ export class GameEngine {
       let startY: number;
       let initialYaw = Math.random() * Math.PI * 2;
 
-      if (isTeammate) {
+      if (arenaStart) {
+        bx = isTeammate ? -34 - (teamSlot % 3) * 3.5 : 34 + (teamSlot % 3) * 3.5;
+        bz = ((teamSlot % 8) - 3.5) * 3.8;
+        startY = groundHeightAt(bx, bz, this.mapId);
+        initialYaw = Math.atan2(-bx, -bz);
+      } else if (isTeammate) {
         const ang = (i / Math.max(1, teammateCount)) * Math.PI * 2;
         const dist = 6 + (i % 4) * 2;
         bx = Math.cos(ang) * dist;
         bz = Math.sin(ang) * dist;
         startY = 34 + Math.random() * 18;
-      } else if ((this.teamMode === '10v10' || this.teamMode === 'squad') && teamAnchors.has(teamId)) {
+      } else if ((twoTeam || this.teamMode === 'squad') && teamAnchors.has(teamId)) {
         const anchor = teamAnchors.get(teamId)!;
         const [ox, oz] = teamSlot === 0 ? [0, 0] : SQUAD_WING_OFFSETS[(teamSlot - 1) % SQUAD_WING_OFFSETS.length];
         const sinA = Math.sin(anchor.yaw);
@@ -1611,7 +1704,7 @@ export class GameEngine {
         startY = anchor.startY;
         initialYaw = anchor.yaw;
       } else {
-        const ang = (i / count) * Math.PI * 2 + Math.random() * 0.35;
+        const ang = (i / Math.max(1, totalToSpawn)) * Math.PI * 2 + Math.random() * 0.35;
         const dist = 34 + Math.random() * 72;
         bx = Math.cos(ang) * dist;
         bz = Math.sin(ang) * dist;
@@ -1621,12 +1714,12 @@ export class GameEngine {
       const rig = createCharacterModel(
         isTeammate
           ? 0x0f172a
-          : this.teamMode === '10v10'
+          : twoTeam
             ? 0x450a0a
             : suitColors[(this.teamMode === 'squad' ? teamId : i) % suitColors.length],
         isTeammate
           ? 0x38bdf8
-          : this.teamMode === '10v10'
+          : twoTeam
             ? 0xef4444
             : accentColors[(this.teamMode === 'squad' ? teamId : i) % accentColors.length],
         0xd9a077,
@@ -1637,14 +1730,14 @@ export class GameEngine {
       const wId = isTeammate ? teammateWeapons[i % teammateWeapons.length] : botWeapons[i % botWeapons.length];
       const wMesh = createWeaponModel(wId);
       rig.weaponMount.add(wMesh);
-      rig.parachuteGroup.visible = true;
+      rig.parachuteGroup.visible = !arenaStart;
 
       const vestLv = isTeammate ? 2 : i % 3 === 0 ? 2 : i % 2 === 0 ? 1 : 0;
       rig.vestMesh.visible = vestLv > 0;
       rig.helmetMesh.visible = isTeammate || i % 3 === 0;
 
       rig.root.position.set(bx, startY, bz);
-      if (isTeammate) {
+      if (isTeammate && !arenaStart) {
         rig.root.visible = false;
       }
       this.scene.add(rig.root);
@@ -1662,9 +1755,9 @@ export class GameEngine {
         helmetDurability: isTeammate || i % 3 === 0 ? 50 : 0,
         weaponId: wId,
         alive: true,
-        parachuting: true,
+        parachuting: !arenaStart,
         position: new THREE.Vector3(bx, startY, bz),
-        velocityY: !isTeammate && (this.teamMode === '10v10' || this.teamMode === 'squad') ? -8.5 : -7 - Math.random() * 3,
+        velocityY: arenaStart ? 0 : !isTeammate && (twoTeam || this.teamMode === 'squad') ? -8.5 : -7 - Math.random() * 3,
         yaw: initialYaw,
         fireCooldown: 0.8 + Math.random() * 1.2,
         lastFiredAt: -10,
@@ -1973,7 +2066,7 @@ export class GameEngine {
         };
         if (remoteUid) {
           const rp = this.remotePlayers.get(remoteUid);
-          if (rp && rp.alive) {
+          if (rp && rp.alive && rp.teamId !== 0) {
             remoteHitUid = remoteUid;
             remoteHeadshot = hitbox === 'head';
             remoteHitDmg =
@@ -3779,7 +3872,7 @@ export class GameEngine {
     let teammateOrder = 0;
     const enemyLeaders = new Map<number, BotActor>();
     const enemySlots = new Map<string, number>();
-    if (this.teamMode === '10v10' || this.teamMode === 'squad') {
+    if (this.isTwoTeamMode() || this.teamMode === 'squad') {
       const teamCounts = new Map<number, number>();
       for (const b of this.bots) {
         if (!b.alive || b.teamId === 0) continue;
@@ -4118,7 +4211,7 @@ export class GameEngine {
         }
       } else if (
         !isTeammate &&
-        (this.teamMode === '10v10' || this.teamMode === 'squad') &&
+        (this.isTwoTeamMode() || this.teamMode === 'squad') &&
         enemyLeaders.has(bot.teamId) &&
         enemyLeaders.get(bot.teamId)!.id !== bot.id
       ) {
@@ -4199,7 +4292,7 @@ export class GameEngine {
     if (this.hp <= 0) {
       this.phase = 'eliminated';
       this.eliminatedBy = attackerName;
-      if (this.isDuelMatch || this.teamMode === '10v10') {
+      if (this.isDuelMatch || this.isTwoTeamMode()) {
         this.placement = 2;
       } else if (this.teamMode === 'squad') {
         const aliveEnemyTeams = new Set(this.bots.filter((b) => b.alive && b.teamId !== 0).map((b) => b.teamId));
@@ -4459,7 +4552,13 @@ export class GameEngine {
     const aliveAllies = (this.hp > 0 ? 1 : 0) + remoteAliveAllies + this.bots.filter((b) => b.alive && b.teamId === 0).length;
     const aliveEnemies = remoteAliveEnemies + this.bots.filter((b) => b.alive && b.teamId !== 0).length;
     const healDuration = this.selectedCharId === 'medic' ? 1.32 : 2.2;
-    const totalMatchPlayers = this.isDuelMatch ? 2 : this.isOnlineMatch ? this.onlineHumanCount + this.aiBotCount : 20;
+    const totalMatchPlayers = this.isDuelMatch
+      ? 2
+      : this.isOnlineMatch
+      ? this.onlineHumanCount + this.aiBotCount
+      : this.teamMode === 'solo' || this.teamMode === 'squad'
+      ? 20
+      : this.activeTeamASize + this.activeTeamBSize;
 
     this.onHudUpdate({
       phase: this.phase,
@@ -4469,6 +4568,9 @@ export class GameEngine {
       queueType: this.queueType,
       isOnlineMatch: this.isOnlineMatch,
       isDuelMatch: this.isDuelMatch,
+      isCustomRoomMatch: this.isCustomRoomMatch,
+      teamASize: this.activeTeamASize,
+      teamBSize: this.activeTeamBSize,
       onlineHumanCount: this.onlineHumanCount,
       aiBotCount: this.aiBotCount,
       hp: Math.ceil(this.hp),

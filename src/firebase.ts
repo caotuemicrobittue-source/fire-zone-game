@@ -34,6 +34,8 @@ import {
   DEFAULT_FREE_WEAPON_SKINS,
   DirectMessageDoc,
   FriendshipDoc,
+  LINKED_VIP_DISPLAY_NAME,
+  LINKED_VIP_TAG,
   MAX_WEAPON_LEVEL,
   PublicPlayer,
   UserAccount,
@@ -42,6 +44,7 @@ import {
   WEAPONS,
   WeaponId,
   WeaponSkinId,
+  isLinkedVipGoogleEmail,
   isMaxAllWeaponsAccount,
   isVip2016Tag,
   resolveAccountOwnedCharSkins,
@@ -137,26 +140,27 @@ export function formatFirebaseAuthError(error: unknown): string {
       ? String((error as { code?: unknown }).code || '')
       : '';
   const msg = error instanceof Error ? error.message : String(error || '');
+  const host = typeof window !== 'undefined' ? window.location.hostname : '';
 
   if (code === 'auth/popup-blocked') {
-    return 'Trình duyệt đã chặn cửa sổ đăng nhập Google (auth/popup-blocked). Hãy cho phép popup hoặc đăng nhập trực tiếp bằng #Tag bên dưới.';
+    return 'Trình duyệt đã chặn cửa sổ đăng nhập Google (auth/popup-blocked). Hãy cho phép popup hoặc đăng nhập bằng Tên & #Tag ở trên.';
   }
   if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-    return 'Cửa sổ đăng nhập Google đã bị đóng trước khi hoàn tất. Bạn có thể thử lại hoặc dùng đăng nhập #Tag.';
+    return 'Cửa sổ đăng nhập Google đã bị đóng trước khi hoàn tất. Bạn có thể thử lại hoặc đăng nhập bằng Tên & #Tag.';
   }
   if (code === 'auth/unauthorized-domain') {
-    return 'Tên miền hiện tại chưa được cấp phép cho Google Auth (auth/unauthorized-domain). Hãy dùng đăng nhập trực tiếp bằng #Tag (#2016) bên dưới.';
+    return `Tên miền "${host || 'hiện tại'}" chưa được cấp phép Google Auth (auth/unauthorized-domain). Hãy thêm tên miền này trong Firebase Console > Authentication > Settings > Authorized domains, hoặc dùng Tên & #Tag ở trên.`;
   }
   if (code === 'auth/network-request-failed') {
     return 'Lỗi kết nối mạng khi xác thực Google (auth/network-request-failed).';
   }
   if (msg.includes('Missing or insufficient permissions') || code === 'permission-denied') {
-    return 'Không đủ quyền truy cập Firestore (permission-denied). Hãy thử đăng nhập bằng #Tag (#2016).';
+    return 'Không đủ quyền truy cập Firestore (permission-denied). Hãy thử đăng nhập lại bằng Google hoặc Tên & #Tag.';
   }
   if (code) {
-    return `Lỗi đăng nhập Google (${code}). Bạn có thể đăng nhập nhanh bằng #Tag (#2016) bên dưới.`;
+    return `Lỗi đăng nhập Google (${code}). Bạn có thể thử lại hoặc dùng Tên & #Tag ở trên.`;
   }
-  return 'Đăng nhập Google thất bại. Bạn có thể thử lại hoặc đăng nhập trực tiếp bằng #Tag (#2016).';
+  return 'Đăng nhập Google thất bại. Bạn có thể thử lại hoặc dùng Tên & #Tag ở trên.';
 }
 
 function sanitizeDisplayName(raw: string): string {
@@ -394,6 +398,115 @@ export async function createUserAccount(
     matchesPlayed: 0,
     weaponLevels,
   };
+}
+
+const inFlightGoogleAccountResolution = new Map<string, Promise<UserAccount | null>>();
+
+export function resolveOrProvisionGoogleAccount(
+  user: User,
+  localFallback?: UserAccount
+): Promise<UserAccount | null> {
+  const existingTask = inFlightGoogleAccountResolution.get(user.uid);
+  if (existingTask) return existingTask;
+
+  const task = (async (): Promise<UserAccount | null> => {
+    const existing = await fetchUserAccount(user.uid);
+    const isLinkedVip = Boolean(user.emailVerified) && isLinkedVipGoogleEmail(user.email);
+
+    if (!isLinkedVip) {
+      return existing;
+    }
+
+    if (!existing) {
+      const created = await createUserAccount(user, {
+        displayName: LINKED_VIP_DISPLAY_NAME,
+        tag: LINKED_VIP_TAG,
+        avatarColor: localFallback?.avatarColor || '#F59E0B',
+        selectedChar: localFallback?.selectedChar || 'striker',
+      });
+
+      if (localFallback) {
+        const merged: UserAccount = {
+          ...created,
+          charSkinId: localFallback.charSkinId || created.charSkinId,
+          weaponSkinId: localFallback.weaponSkinId || created.weaponSkinId,
+          gold: Math.max(created.gold, localFallback.gold ?? 0),
+          rankPoints: Math.max(created.rankPoints, localFallback.rankPoints ?? 1000),
+          kills: Math.max(created.kills, localFallback.kills ?? 0),
+          wins: Math.max(created.wins, localFallback.wins ?? 0),
+          matchesPlayed: Math.max(created.matchesPlayed, localFallback.matchesPlayed ?? 0),
+          ownedCharSkins: resolveAccountOwnedCharSkins(LINKED_VIP_TAG, localFallback.ownedCharSkins),
+          ownedWeaponSkins: resolveAccountOwnedWeaponSkins(LINKED_VIP_TAG, localFallback.ownedWeaponSkins),
+          weaponLevels: resolveAccountWeaponLevels(LINKED_VIP_DISPLAY_NAME, LINKED_VIP_TAG, localFallback.weaponLevels),
+        };
+        await syncUserAccountUpdate(merged);
+        return merged;
+      }
+
+      return created;
+    }
+
+    const needsIdentitySync =
+      existing.displayName !== LINKED_VIP_DISPLAY_NAME || existing.tag !== LINKED_VIP_TAG;
+    const upgradedCharSkins = resolveAccountOwnedCharSkins(LINKED_VIP_TAG, existing.ownedCharSkins);
+    const upgradedWeaponSkins = resolveAccountOwnedWeaponSkins(LINKED_VIP_TAG, existing.ownedWeaponSkins);
+    const upgradedWeaponLevels = resolveAccountWeaponLevels(
+      LINKED_VIP_DISPLAY_NAME,
+      LINKED_VIP_TAG,
+      existing.weaponLevels
+    );
+    const needsUpgradeSync =
+      needsIdentitySync ||
+      existing.gold < VIP_2016_GOLD ||
+      upgradedCharSkins.length !== (existing.ownedCharSkins?.length ?? 0) ||
+      upgradedWeaponSkins.length !== (existing.ownedWeaponSkins?.length ?? 0);
+
+    if (!needsUpgradeSync) {
+      return existing;
+    }
+
+    const upgraded: UserAccount = {
+      ...existing,
+      displayName: LINKED_VIP_DISPLAY_NAME,
+      tag: LINKED_VIP_TAG,
+      gold: Math.max(
+        existing.gold,
+        needsIdentitySync ? localFallback?.gold ?? 0 : 0,
+        VIP_2016_GOLD
+      ),
+      rankPoints: needsIdentitySync
+        ? Math.max(existing.rankPoints, localFallback?.rankPoints ?? 1000)
+        : existing.rankPoints,
+      kills: needsIdentitySync
+        ? Math.max(existing.kills, localFallback?.kills ?? 0)
+        : existing.kills,
+      wins: needsIdentitySync
+        ? Math.max(existing.wins, localFallback?.wins ?? 0)
+        : existing.wins,
+      matchesPlayed: needsIdentitySync
+        ? Math.max(existing.matchesPlayed, localFallback?.matchesPlayed ?? 0)
+        : existing.matchesPlayed,
+      charSkinId:
+        needsIdentitySync && existing.charSkinId === 'default' && localFallback?.charSkinId
+          ? localFallback.charSkinId
+          : existing.charSkinId,
+      weaponSkinId:
+        needsIdentitySync && existing.weaponSkinId === 'standard' && localFallback?.weaponSkinId
+          ? localFallback.weaponSkinId
+          : existing.weaponSkinId,
+      ownedCharSkins: upgradedCharSkins,
+      ownedWeaponSkins: upgradedWeaponSkins,
+      weaponLevels: upgradedWeaponLevels,
+    };
+
+    await syncUserAccountUpdate(upgraded);
+    return upgraded;
+  })().finally(() => {
+    inFlightGoogleAccountResolution.delete(user.uid);
+  });
+
+  inFlightGoogleAccountResolution.set(user.uid, task);
+  return task;
 }
 
 export async function syncUserAccountUpdate(account: UserAccount): Promise<void> {

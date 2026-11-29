@@ -1,6 +1,7 @@
 import {
   Award,
   Box,
+  Chrome,
   Coins,
   Crosshair,
   Eye,
@@ -32,9 +33,11 @@ import {
   CHARACTER_SKINS,
   CharacterId,
   CharacterSkinId,
+  CustomMatchConfig,
   DEFAULT_FREE_WEAPON_SKINS,
   getCaseWeaponSkins,
   getRankInfo,
+  getTeamModeLabel,
   isVip2016Tag,
   MAP_PRESETS,
   MapId,
@@ -51,6 +54,8 @@ import { DuelInviteEvent, QueueStatus } from '../network/onlineClient';
 interface LobbyOverlayProps {
   account: UserAccount;
   isGuest: boolean;
+  authLoading?: boolean;
+  onLinkGoogle?: () => void;
   onSignOut: () => void;
   selectedChar: CharacterId;
   onSelectChar: (id: CharacterId) => void;
@@ -58,6 +63,8 @@ interface LobbyOverlayProps {
   onSelectCameraMode: (mode: CameraMode) => void;
   teamMode: TeamMode;
   onSelectTeamMode: (mode: TeamMode) => void;
+  customConfig: CustomMatchConfig;
+  onChangeCustomConfig: (next: CustomMatchConfig) => void;
   queueType: QueueType;
   onSelectQueueType: (queue: QueueType) => void;
   mapId: MapId;
@@ -93,6 +100,8 @@ interface LobbyOverlayProps {
 export function LobbyOverlay({
   account,
   isGuest,
+  authLoading = false,
+  onLinkGoogle,
   onSignOut,
   selectedChar,
   onSelectChar,
@@ -100,6 +109,8 @@ export function LobbyOverlay({
   onSelectCameraMode,
   teamMode,
   onSelectTeamMode,
+  customConfig,
+  onChangeCustomConfig,
   queueType,
   onSelectQueueType,
   mapId,
@@ -167,9 +178,23 @@ export function LobbyOverlay({
             </span>
             <span className="font-mono-hud text-[11px] text-amber-400">#{account.tag}</span>
             {isGuest && (
-              <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-300">
-                Khách
-              </span>
+              <>
+                <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-300">
+                  Khách
+                </span>
+                {onLinkGoogle && (
+                  <button
+                    type="button"
+                    onClick={onLinkGoogle}
+                    disabled={authLoading}
+                    title="Đăng nhập / liên kết tài khoản Google"
+                    className="flex items-center gap-1 rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-300 hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <Chrome className="h-3 w-3" />
+                    <span>{authLoading ? '...' : 'Google'}</span>
+                  </button>
+                )}
+              </>
             )}
             <button
               type="button"
@@ -187,7 +212,7 @@ export function LobbyOverlay({
           <span className="font-semibold text-white">{activeMap.name}</span>
           <span aria-hidden="true">·</span>
           <span>
-            {teamMode === '10v10' ? 'Đấu Đội 10v10' : teamMode === 'squad' ? 'Đấu Đội 4v4' : 'Đấu Đơn'}
+            {getTeamModeLabel(teamMode, customConfig.teamASize, customConfig.teamBSize)}
           </span>
           <span aria-hidden="true">·</span>
           <span>{queueType === 'ranked' ? 'Đấu Hạng' : 'Đấu Thường'}</span>
@@ -548,7 +573,7 @@ export function LobbyOverlay({
           {incomingPartyInvite && (
             <div className="w-full md:w-80 rounded-xl border border-sky-400/50 bg-[#0B0E14]/95 p-3 text-xs space-y-2">
               <div className="font-bold text-sky-300">
-                {incomingPartyInvite.fromName} mời bạn vào đội ({incomingPartyInvite.code})
+                {incomingPartyInvite.fromName} mời vào phòng {getTeamModeLabel(incomingPartyInvite.teamMode)} ({incomingPartyInvite.code})
               </div>
               <div className="flex gap-2">
                 <button
@@ -667,43 +692,138 @@ export function LobbyOverlay({
               </button>
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5">
-              <button
-                type="button"
-                onClick={() => onSelectTeamMode('solo')}
-                className={`rounded-lg border px-2 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  teamMode === 'solo'
-                    ? 'border-sky-400 bg-sky-500/18 text-sky-300'
-                    : 'border-white/10 bg-white/5 text-slate-300 hover:border-white/25'
-                }`}
-              >
-                Đấu Đơn
-              </button>
-              <button
-                type="button"
-                onClick={() => onSelectTeamMode('squad')}
-                className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  teamMode === 'squad'
-                    ? 'border-sky-400 bg-sky-500/18 text-sky-300'
-                    : 'border-white/10 bg-white/5 text-slate-300 hover:border-white/25'
-                }`}
-              >
-                <Users className="h-3.5 w-3.5 shrink-0" />
-                <span>4v4</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onSelectTeamMode('10v10')}
-                className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  teamMode === '10v10'
-                    ? 'border-sky-400 bg-sky-500/18 text-sky-300'
-                    : 'border-white/10 bg-white/5 text-slate-300 hover:border-white/25'
-                }`}
-              >
-                <Users className="h-3.5 w-3.5 shrink-0" />
-                <span>10v10</span>
-              </button>
+            <div className="grid grid-cols-4 gap-1">
+              {(
+                [
+                  { id: 'solo', label: 'Đơn' },
+                  { id: '2v2', label: '2v2' },
+                  { id: 'squad', label: '4v4' },
+                  { id: '5v5', label: '5v5' },
+                  { id: '10v10', label: '10v10' },
+                  { id: '2v10', label: '2v10' },
+                  { id: 'custom', label: 'Tùy Chỉnh' },
+                ] as { id: TeamMode; label: string }[]
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onSelectTeamMode(m.id)}
+                  className={`rounded-lg border px-1.5 py-1.5 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    m.id === 'custom' ? 'col-span-2' : ''
+                  } ${
+                    teamMode === m.id
+                      ? 'border-sky-400 bg-sky-500/20 text-sky-300'
+                      : 'border-white/10 bg-white/5 text-slate-300 hover:border-white/25'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
             </div>
+
+            {teamMode === 'custom' && (
+              <div className="rounded-lg border border-sky-400/30 bg-sky-500/8 px-2.5 py-2 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-bold text-sky-300">Đội A:</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeCustomConfig({
+                          ...customConfig,
+                          teamASize: Math.max(1, customConfig.teamASize - 1),
+                        })
+                      }
+                      className="h-5 w-5 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
+                    >
+                      -
+                    </button>
+                    <span className="w-5 text-center font-mono-hud font-bold text-white">
+                      {customConfig.teamASize}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeCustomConfig({
+                          ...customConfig,
+                          teamASize: Math.min(10, customConfig.teamASize + 1),
+                        })
+                      }
+                      className="h-5 w-5 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
+                    >
+                      +
+                    </button>
+                  </div>
+                  <span className="font-bold text-slate-400">vs</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-bold text-rose-300">Đội B:</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeCustomConfig({
+                          ...customConfig,
+                          teamBSize: Math.max(1, customConfig.teamBSize - 1),
+                        })
+                      }
+                      className="h-5 w-5 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
+                    >
+                      -
+                    </button>
+                    <span className="w-5 text-center font-mono-hud font-bold text-white">
+                      {customConfig.teamBSize}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeCustomConfig({
+                          ...customConfig,
+                          teamBSize: Math.min(10, customConfig.teamBSize + 1),
+                        })
+                      }
+                      className="h-5 w-5 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeCustomConfig({ ...customConfig, allowAi: !customConfig.allowAi })
+                    }
+                    className={`rounded border px-2 py-0.5 font-semibold cursor-pointer ${
+                      customConfig.allowAi
+                        ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-300'
+                        : 'border-amber-400/50 bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {customConfig.allowAi ? 'Offline: Có AI' : 'Offline: Ít AI'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeCustomConfig({
+                        ...customConfig,
+                        startStyle: customConfig.startStyle === 'plane' ? 'arena' : 'plane',
+                      })
+                    }
+                    className="rounded border border-white/15 bg-white/5 px-2 py-0.5 font-semibold text-slate-200 hover:border-white/30 cursor-pointer"
+                  >
+                    {customConfig.startStyle === 'arena' ? 'Đấu Trường Ngay' : 'Nhảy Dù'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => onOpenSocial('party')}
+              className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/12 px-2.5 py-1.5 text-[11px] font-bold text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+            >
+              <Users className="h-3.5 w-3.5 shrink-0" />
+              <span>Phòng Tùy Chỉnh (10v10 Không AI · 2v10 · Chọn Phe)</span>
+            </button>
 
             <div className="grid grid-cols-2 gap-1.5">
               <button
@@ -768,10 +888,12 @@ export function LobbyOverlay({
                 <button
                   type="button"
                   onClick={() => onOpenSocial('party')}
-                  className="w-full flex items-center justify-center gap-2 rounded-xl bg-sky-500 px-6 py-3 font-display text-sm font-bold tracking-wider text-slate-950 hover:bg-sky-400 cursor-pointer shadow-lg whitespace-nowrap shrink-0"
+                  className="w-full flex items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-3 font-display text-sm font-bold tracking-wider text-slate-950 hover:bg-sky-400 cursor-pointer shadow-lg whitespace-nowrap shrink-0"
                 >
                   <Users className="h-4 w-4" />
-                  <span>PHÒNG ĐỘI {party.code} ({party.members.length} NGƯỜI)</span>
+                  <span>
+                    PHÒNG {party.code} · {party.teamASize}v{party.teamBSize} ({party.members.length} NGƯỜI)
+                  </span>
                 </button>
               ) : (
                 <button

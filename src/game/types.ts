@@ -73,8 +73,54 @@ export const MAP_PRESETS: MapPreset[] = [
 
 export type CharacterId = 'striker' | 'sprinter' | 'vanguard' | 'assassin' | 'medic' | 'marksman';
 export type CameraMode = 'fpp' | 'tps';
-export type TeamMode = 'solo' | 'squad' | '10v10';
+export type TeamMode = 'solo' | '2v2' | 'squad' | '5v5' | '10v10' | '2v10' | 'custom';
 export type QueueType = 'classic' | 'ranked';
+export type MatchStartStyle = 'plane' | 'arena';
+
+export interface CustomMatchConfig {
+  teamASize: number; // 1..10
+  teamBSize: number; // 1..10
+  allowAi: boolean;
+  startStyle: MatchStartStyle;
+  startingArmor: 0 | 1 | 2 | 3;
+}
+
+export function getPresetTeamSizes(
+  mode: TeamMode,
+  custom?: Pick<CustomMatchConfig, 'teamASize' | 'teamBSize'>
+): { teamASize: number; teamBSize: number } {
+  if (mode === '2v2') return { teamASize: 2, teamBSize: 2 };
+  if (mode === 'squad') return { teamASize: 4, teamBSize: 4 };
+  if (mode === '5v5') return { teamASize: 5, teamBSize: 5 };
+  if (mode === '10v10') return { teamASize: 10, teamBSize: 10 };
+  if (mode === '2v10') return { teamASize: 2, teamBSize: 10 };
+  if (mode === 'custom') {
+    const a = Math.max(1, Math.min(10, Math.round(custom?.teamASize ?? 4)));
+    const b = Math.max(1, Math.min(10, Math.round(custom?.teamBSize ?? 4)));
+    return { teamASize: a, teamBSize: b };
+  }
+  return { teamASize: 1, teamBSize: 19 };
+}
+
+export function isTwoTeamGameMode(mode: TeamMode): boolean {
+  return mode === '2v2' || mode === '5v5' || mode === '10v10' || mode === '2v10' || mode === 'custom';
+}
+
+export function getTeamModeLabel(
+  mode: TeamMode,
+  teamASize?: number,
+  teamBSize?: number
+): string {
+  if (mode === 'solo') return 'Đấu Đơn';
+  if (mode === '2v2') return 'Đội 2v2';
+  if (mode === 'squad') return 'Đội 4v4';
+  if (mode === '5v5') return 'Đội 5v5';
+  if (mode === '10v10') return 'Đội 10v10';
+  if (mode === '2v10') return 'Đội 2v10';
+  const a = Math.max(1, Math.min(10, Math.round(teamASize ?? 4)));
+  const b = Math.max(1, Math.min(10, Math.round(teamBSize ?? 4)));
+  return `Tùy Chỉnh ${a}v${b}`;
+}
 export type CharacterSkinId =
   | 'default'
   | 'male_1'
@@ -534,7 +580,7 @@ export function computeRankDelta(
   let placeBonus = 0;
   if (isVictory || placement === 1) {
     placeBonus = 45;
-  } else if (teamMode === '10v10') {
+  } else if (isTwoTeamGameMode(teamMode)) {
     placeBonus = -10;
   } else if (teamMode === 'squad') {
     if (placement === 2) placeBonus = 24;
@@ -1159,13 +1205,20 @@ export function getWeaponUpgradeCost(currentLevel: number): number {
 }
 
 export const VIP_2016_GOLD = 100000;
+export const LINKED_VIP_GOOGLE_EMAIL = 'caotuemicrobittue@gmail.com';
+export const LINKED_VIP_DISPLAY_NAME = 'caotuedz';
+export const LINKED_VIP_TAG = '2016';
+
+export function isLinkedVipGoogleEmail(email?: string | null): boolean {
+  return (email || '').trim().toLowerCase() === LINKED_VIP_GOOGLE_EMAIL;
+}
 
 export function isVip2016Tag(tag: string): boolean {
-  return tag.replace(/^#/, '').trim() === '2016';
+  return tag.replace(/^#/, '').trim() === LINKED_VIP_TAG;
 }
 
 export function isMaxAllWeaponsAccount(displayName: string, tag: string): boolean {
-  return displayName.trim().toLowerCase() === 'caotuedz' && isVip2016Tag(tag);
+  return displayName.trim().toLowerCase() === LINKED_VIP_DISPLAY_NAME && isVip2016Tag(tag);
 }
 
 export function createDefaultWeaponLevels(defaultLevel = 1): Record<string, number> {
@@ -1315,6 +1368,9 @@ export interface HudSnapshot {
   queueType: QueueType;
   isOnlineMatch: boolean;
   isDuelMatch: boolean;
+  isCustomRoomMatch?: boolean;
+  teamASize?: number;
+  teamBSize?: number;
   onlineHumanCount: number;
   aiBotCount: number;
   hp: number;
@@ -1443,6 +1499,7 @@ export interface PartyMemberInfo {
   weaponSkinId: WeaponSkinId;
   rankPoints: number;
   ready: boolean;
+  teamSide: 0 | 1;
 }
 
 export interface PartyRoomState {
@@ -1451,6 +1508,11 @@ export interface PartyRoomState {
   teamMode: TeamMode;
   queueType: QueueType;
   mapId: MapId;
+  teamASize: number;
+  teamBSize: number;
+  allowAi: boolean;
+  startStyle: MatchStartStyle;
+  startingArmor: 0 | 1 | 2 | 3;
   members: PartyMemberInfo[];
   messages: { id: string; senderName: string; text: string; ts: number }[];
 }

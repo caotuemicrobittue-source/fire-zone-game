@@ -1,6 +1,14 @@
 import { Crosshair, Eye, LogOut, Settings, Shield, ShoppingBag, Smartphone, Volume2, VolumeX } from 'lucide-react';
 import { useState } from 'react';
-import { FloatingDamage, GameSettings, HudSnapshot, MAP_PRESETS, WEAPONS } from '../game/types';
+import {
+  FloatingDamage,
+  GameSettings,
+  getTeamModeLabel,
+  HudSnapshot,
+  isTwoTeamGameMode,
+  MAP_PRESETS,
+  WEAPONS,
+} from '../game/types';
 import { ISLAND_RADIUS } from '../game/world';
 import { MobileControls } from './MobileControls';
 
@@ -199,8 +207,8 @@ export function HUD({
             <span className="text-white font-bold">{hud.zoneTimer}s</span>
           </div>
 
-          {/* Squad / 10v10 Teammate Live HP List */}
-          {(hud.teamMode === 'squad' || hud.teamMode === '10v10') && hud.teammates.length > 0 && (
+          {/* Teammate Live HP List */}
+          {hud.teamMode !== 'solo' && hud.teammates.length > 0 && (
             <div
               className={`rounded-lg border border-white/12 bg-[#0B0E14]/88 p-2 ${
                 hud.teammates.length > 3 ? 'w-[216px] grid grid-cols-2 gap-x-2 gap-y-1.5' : 'w-[136px] space-y-1.5'
@@ -227,7 +235,7 @@ export function HUD({
         {/* Top-Center: Alive / Team Score / Kills Counter + Announcements */}
         <div className="flex flex-col items-center gap-2">
           <div className="flex items-center gap-4 rounded-xl border border-white/15 bg-[#0B0E14]/88 px-5 py-2 font-mono-hud text-sm">
-            {hud.teamMode === '10v10' ? (
+            {hud.isCustomRoomMatch || isTwoTeamGameMode(hud.teamMode) ? (
               <div className="flex items-center gap-2 whitespace-nowrap">
                 <span className="text-sky-300 text-xs font-semibold">PHE TA</span>
                 <span className="font-display text-lg font-bold text-sky-400">{hud.allyAliveCount}</span>
@@ -253,9 +261,15 @@ export function HUD({
                   {hud.isDuelMatch
                     ? 'SOLO 1V1'
                     : [
-                        hud.teamMode === '10v10' ? 'ĐỘI 10V10' : hud.teamMode === 'squad' ? 'ĐỘI 4V4' : null,
+                        hud.teamMode !== 'solo'
+                          ? getTeamModeLabel(hud.teamMode, hud.teamASize, hud.teamBSize).toUpperCase()
+                          : null,
                         hud.queueType === 'ranked' ? 'HẠNG' : null,
-                        hud.isOnlineMatch ? `${hud.onlineHumanCount} Người · ${hud.aiBotCount} AI` : null,
+                        hud.isOnlineMatch
+                          ? hud.aiBotCount === 0
+                            ? `${hud.onlineHumanCount} Người · Không AI`
+                            : `${hud.onlineHumanCount} Người · ${hud.aiBotCount} AI`
+                          : null,
                       ]
                         .filter(Boolean)
                         .join(' · ')}

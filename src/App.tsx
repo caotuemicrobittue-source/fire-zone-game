@@ -12,9 +12,9 @@ import { SocialPanel } from './components/SocialPanel';
 import {
   acceptFriendRequest,
   createUserAccount,
-  fetchUserAccount,
   formatFirebaseAuthError,
   removeFriendship,
+  resolveOrProvisionGoogleAccount,
   searchPlayerAccounts,
   sendDirectMessageToFirestore,
   sendFriendRequest,
@@ -35,6 +35,7 @@ import {
   CHARACTER_SKINS,
   CharacterId,
   CharacterSkinId,
+  CustomMatchConfig,
   DEFAULT_FREE_WEAPON_SKINS,
   DirectMessageDoc,
   FloatingDamage,
@@ -42,7 +43,10 @@ import {
   GameSettings,
   getWeaponUpgradeCost,
   HudSnapshot,
+  isLinkedVipGoogleEmail,
   isVip2016Tag,
+  LINKED_VIP_DISPLAY_NAME,
+  LINKED_VIP_TAG,
   loadGameSettings,
   MapId,
   MAX_WEAPON_LEVEL,
@@ -169,6 +173,13 @@ export default function App() {
   const [selectedChar, setSelectedChar] = useState<CharacterId>('striker');
   const [cameraMode, setCameraMode] = useState<CameraMode>('fpp');
   const [teamMode, setTeamMode] = useState<TeamMode>('10v10');
+  const [customConfig, setCustomConfig] = useState<CustomMatchConfig>({
+    teamASize: 2,
+    teamBSize: 10,
+    allowAi: true,
+    startStyle: 'plane',
+    startingArmor: 0,
+  });
   const [queueType, setQueueType] = useState<QueueType>('classic');
   const [mapId, setMapId] = useState<MapId>('bermuda');
   const [charSkinId, setCharSkinId] = useState<CharacterSkinId>('default');
@@ -268,9 +279,12 @@ export default function App() {
         setIsGuest(false);
         setAuthLoading(true);
         try {
-          const existing = await fetchUserAccount(user.uid);
-          if (existing) {
-            setAccount(existing);
+          const localFallback = isLinkedVipGoogleEmail(user.email)
+            ? loadSavedLocalAccount(LINKED_VIP_TAG, LINKED_VIP_DISPLAY_NAME)
+            : undefined;
+          const resolved = await resolveOrProvisionGoogleAccount(user, localFallback);
+          if (resolved) {
+            setAccount(resolved);
             setAuthError(null);
             try {
               localStorage.removeItem(EXPLICIT_SIGNOUT_KEY);
@@ -501,19 +515,25 @@ export default function App() {
     setAuthLoading(true);
     try {
       const user = await signInWithGoogleAccount();
-      const existing = await fetchUserAccount(user.uid);
-      if (existing) {
-        setAccount(existing);
+      const localFallback = isLinkedVipGoogleEmail(user.email)
+        ? loadSavedLocalAccount(LINKED_VIP_TAG, LINKED_VIP_DISPLAY_NAME)
+        : undefined;
+      const resolved = await resolveOrProvisionGoogleAccount(user, localFallback);
+      if (resolved) {
+        setAccount(resolved);
         setIsGuest(false);
         try {
           localStorage.removeItem(EXPLICIT_SIGNOUT_KEY);
         } catch {
           // ignore
         }
+        showToast(`Đã đăng nhập Google: ${resolved.displayName} #${resolved.tag}!`);
       }
     } catch (err) {
       console.error(err);
-      setAuthError(formatFirebaseAuthError(err));
+      const formatted = formatFirebaseAuthError(err);
+      setAuthError(formatted);
+      showToast(formatted);
     } finally {
       setAuthLoading(false);
     }
@@ -615,6 +635,11 @@ export default function App() {
   const handleTeamModeChange = (mode: TeamMode) => {
     setTeamMode(mode);
     engineRef.current?.setMatchConfig({ teamMode: mode });
+  };
+
+  const handleCustomConfigChange = (next: CustomMatchConfig) => {
+    setCustomConfig(next);
+    engineRef.current?.setMatchConfig({ customConfig: next });
   };
 
   const handleQueueTypeChange = (queue: QueueType) => {
@@ -735,7 +760,14 @@ export default function App() {
     if (hud?.isOnlineMatch) {
       onlineClient.leaveMatch();
       engineRef.current?.returnToLobby();
-      onlineClient.joinQueue(teamMode, queueType, mapId);
+      onlineClient.joinQueue(
+        teamMode,
+        queueType,
+        mapId,
+        teamMode === 'custom'
+          ? { teamASize: customConfig.teamASize, teamBSize: customConfig.teamBSize }
+          : undefined
+      );
     } else {
       engineRef.current?.startMatch();
     }
@@ -778,6 +810,8 @@ export default function App() {
         <LobbyOverlay
           account={account}
           isGuest={isGuest}
+          authLoading={authLoading}
+          onLinkGoogle={() => void handleGoogleLogin()}
           onSignOut={() => void handleSignOut()}
           selectedChar={selectedChar}
           onSelectChar={handleSelectChar}
@@ -785,6 +819,8 @@ export default function App() {
           onSelectCameraMode={handleCameraModeChange}
           teamMode={teamMode}
           onSelectTeamMode={handleTeamModeChange}
+          customConfig={customConfig}
+          onChangeCustomConfig={handleCustomConfigChange}
           queueType={queueType}
           onSelectQueueType={handleQueueTypeChange}
           mapId={mapId}
@@ -818,7 +854,16 @@ export default function App() {
           }}
           onOpenArmory={() => setShowArmory(true)}
           onOpenSocial={(tab = 'friends') => setSocialTab(tab)}
-          onJoinOnlineQueue={() => onlineClient.joinQueue(teamMode, queueType, mapId)}
+          onJoinOnlineQueue={() =>
+            onlineClient.joinQueue(
+              teamMode,
+              queueType,
+              mapId,
+              teamMode === 'custom'
+                ? { teamASize: customConfig.teamASize, teamBSize: customConfig.teamBSize }
+                : undefined
+            )
+          }
           onCancelQueue={() => onlineClient.cancelQueue()}
           onStartQueueNow={() => onlineClient.startQueueNow()}
           onStartMatch={() => engineRef.current?.startMatch()}
@@ -884,12 +929,13 @@ export default function App() {
               );
             }
           }}
-          onCreateParty={(tMode, qType, mId) => onlineClient.createParty(tMode, qType, mId)}
+          onCreateParty={(tMode, qType, mId, custom) => onlineClient.createParty(tMode, qType, mId, custom)}
           onJoinParty={(code) => onlineClient.joinParty(code)}
           onLeaveParty={() => onlineClient.leaveParty()}
+          onSwitchPartyTeam={(side, targetUid) => onlineClient.switchPartyTeam(side, targetUid)}
           onInviteToParty={(toUid) => {
             onlineClient.inviteToParty(toUid);
-            showToast('Đã gửi lời mời vào đội!');
+            showToast('Đã gửi lời mời vào phòng đội!');
           }}
           onUpdatePartyConfig={(cfg) => onlineClient.updatePartyConfig(cfg)}
           onSendPartyChat={(text) => onlineClient.sendPartyChat(text)}

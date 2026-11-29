@@ -1,5 +1,5 @@
 import { Award, Coins, RotateCcw, Skull, Trophy } from 'lucide-react';
-import { getRankInfo, HudSnapshot, MAP_PRESETS } from '../game/types';
+import { getRankInfo, getTeamModeLabel, HudSnapshot, MAP_PRESETS } from '../game/types';
 
 interface ResultOverlayProps {
   hud: HudSnapshot;
@@ -27,11 +27,7 @@ export function ResultOverlay({ hud, goldEarned, onPlayAgain, onBackToLobby }: R
               <span className="mx-1.5">·</span>
               {hud.isDuelMatch
                 ? 'Solo 1v1'
-                : hud.teamMode === '10v10'
-                ? 'Đấu Đội 10v10'
-                : hud.teamMode === 'squad'
-                ? 'Đấu Đội 4v4'
-                : 'Đấu Đơn'}
+                : getTeamModeLabel(hud.teamMode, hud.teamASize, hud.teamBSize)}
               <span className="mx-1.5">·</span>
               {isVictory ? 'Chiến thắng tuyệt đối' : `Bị hạ gục bởi ${hud.eliminatedBy || 'Đối thủ'}`}
             </div>

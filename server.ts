@@ -28,6 +28,9 @@ interface ClientSession {
   roomId: string | null;
 }
 
+type TeamMode = 'solo' | '2v2' | 'squad' | '5v5' | '10v10' | '2v10' | 'custom';
+type MatchStartStyle = 'plane' | 'arena';
+
 interface PartyMember {
   uid: string;
   displayName: string;
@@ -38,23 +41,31 @@ interface PartyMember {
   weaponSkinId: string;
   rankPoints: number;
   ready: boolean;
+  teamSide: 0 | 1;
 }
 
 interface PartyRoom {
   code: string;
   leaderUid: string;
-  teamMode: 'solo' | 'squad' | '10v10';
+  teamMode: TeamMode;
   queueType: 'classic' | 'ranked';
   mapId: 'bermuda' | 'kalahari' | 'alpine';
+  teamASize: number;
+  teamBSize: number;
+  allowAi: boolean;
+  startStyle: MatchStartStyle;
+  startingArmor: 0 | 1 | 2 | 3;
   members: PartyMember[];
   messages: { id: string; senderName: string; text: string; ts: number }[];
 }
 
 interface QueueBucket {
   key: string;
-  teamMode: 'solo' | 'squad' | '10v10';
+  teamMode: TeamMode;
   queueType: 'classic' | 'ranked';
   mapId: 'bermuda' | 'kalahari' | 'alpine';
+  teamASize: number;
+  teamBSize: number;
   entries: { uid: string; partyCode: string | null }[];
   countdown: number;
   timer: NodeJS.Timeout | null;
@@ -85,7 +96,7 @@ interface MatchHuman {
 
 interface MatchRoom {
   id: string;
-  teamMode: 'solo' | 'squad' | '10v10';
+  teamMode: TeamMode;
   queueType: 'classic' | 'ranked';
   mapId: 'bermuda' | 'kalahari' | 'alpine';
   isDuel: boolean;
@@ -182,14 +193,54 @@ function removeUidFromQueues(uid: string) {
   }
 }
 
-function targetTotalForMode(mode: 'solo' | 'squad' | '10v10'): number {
-  if (mode === '10v10') return 20;
-  if (mode === 'squad') return 16;
-  return 20;
+function parseTeamMode(raw: unknown, fallback: TeamMode = '10v10'): TeamMode {
+  if (
+    raw === 'solo' ||
+    raw === '2v2' ||
+    raw === 'squad' ||
+    raw === '5v5' ||
+    raw === '10v10' ||
+    raw === '2v10' ||
+    raw === 'custom'
+  ) {
+    return raw;
+  }
+  return fallback;
+}
+
+function clampSideSize(raw: unknown, fallback: number): number {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(10, n));
+}
+
+function normalizeTeamSizes(
+  mode: TeamMode,
+  rawA?: unknown,
+  rawB?: unknown
+): { teamASize: number; teamBSize: number } {
+  if (mode === '2v2') return { teamASize: 2, teamBSize: 2 };
+  if (mode === 'squad') return { teamASize: 4, teamBSize: 4 };
+  if (mode === '5v5') return { teamASize: 5, teamBSize: 5 };
+  if (mode === '10v10') return { teamASize: 10, teamBSize: 10 };
+  if (mode === '2v10') return { teamASize: 2, teamBSize: 10 };
+  if (mode === 'custom') {
+    return {
+      teamASize: clampSideSize(rawA, 4),
+      teamBSize: clampSideSize(rawB, 4),
+    };
+  }
+  return { teamASize: 1, teamBSize: 19 };
+}
+
+function targetTotalForBucket(bucket: Pick<QueueBucket, 'teamMode' | 'teamASize' | 'teamBSize'>): number {
+  if (bucket.teamMode === 'solo') return 20;
+  if (bucket.teamMode === 'squad') return 20;
+  return bucket.teamASize + bucket.teamBSize;
 }
 
 function notifyBucketStatus(bucket: QueueBucket) {
-  const targetTotal = targetTotalForMode(bucket.teamMode);
+  const targetTotal = targetTotalForBucket(bucket);
   const humanCount = bucket.entries.length;
   const aiCount = Math.max(0, targetTotal - humanCount);
   for (const entry of bucket.entries) {
@@ -216,12 +267,12 @@ function launchMatchFromBucket(bucket: QueueBucket) {
   if (bucket.entries.length === 0) return;
 
   const roomId = `room_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-  const targetTotal = targetTotalForMode(bucket.teamMode);
+  const targetTotal = targetTotalForBucket(bucket);
   const humansMap = new Map<string, MatchHuman>();
 
-  // Group by partyCode so party friends share teamId=0 (or opposing teams if two parties queue)
   const partyTeamMap = new Map<string, number>();
-  let nextSoloTeam = 0;
+  let team0Humans = 0;
+  let team1Humans = 0;
 
   bucket.entries.forEach((entry, idx) => {
     const sess = sessionByUid.get(entry.uid);
@@ -235,9 +286,15 @@ function launchMatchFromBucket(bucket: QueueBucket) {
       }
       teamId = partyTeamMap.get(entry.partyCode)!;
     } else {
-      teamId = nextSoloTeam % 2;
-      nextSoloTeam += 1;
+      if (team0Humans < bucket.teamASize && (team0Humans <= team1Humans || team1Humans >= bucket.teamBSize)) {
+        teamId = 0;
+      } else {
+        teamId = 1;
+      }
     }
+
+    if (teamId === 0) team0Humans += 1;
+    else if (teamId === 1) team1Humans += 1;
 
     const maxHp = sess.profile.selectedChar === 'vanguard' ? 230 : sess.profile.selectedChar === 'medic' ? 210 : 200;
     humansMap.set(entry.uid, {
@@ -278,6 +335,10 @@ function launchMatchFromBucket(bucket: QueueBucket) {
     spawnIndex: h.spawnIndex,
   }));
 
+  const isTwoTeam = bucket.teamMode !== 'solo' && bucket.teamMode !== 'squad';
+  const teamAAi = isTwoTeam ? Math.max(0, bucket.teamASize - team0Humans) : Math.max(0, 3 - team0Humans);
+  const teamBAi = isTwoTeam ? Math.max(0, bucket.teamBSize - team1Humans) : Math.max(0, aiBotCount - teamAAi);
+
   for (const h of humansMap.values()) {
     const sess = sessionByUid.get(h.uid);
     if (!sess) continue;
@@ -290,6 +351,99 @@ function launchMatchFromBucket(bucket: QueueBucket) {
       queueType: room.queueType,
       mapId: room.mapId,
       isDuel: false,
+      teamASize: bucket.teamASize,
+      teamBSize: bucket.teamBSize,
+      allyAiCount: h.teamId === 0 ? teamAAi : teamBAi,
+      enemyAiCount: h.teamId === 0 ? teamBAi : teamAAi,
+      localUid: h.uid,
+      localTeamId: h.teamId,
+      aiBotCount,
+      humans: humanSeeds,
+    });
+  }
+  broadcastPresence();
+}
+
+function launchMatchFromParty(party: PartyRoom, requesterUid: string) {
+  const teamAMembers = party.members.filter((m) => m.teamSide === 0);
+  const teamBMembers = party.members.filter((m) => m.teamSide === 1);
+
+  if (!party.allowAi && (teamAMembers.length === 0 || teamBMembers.length === 0)) {
+    sendToUid(requesterUid, 'toast:error', {
+      message: 'Chế độ Không AI cần ít nhất 1 người ở Đội A và 1 người ở Đội B (hoặc bật Bù AI)!',
+    });
+    return;
+  }
+
+  party.members.forEach((m) => removeUidFromQueues(m.uid));
+
+  const roomId = `custom_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+  const humansMap = new Map<string, MatchHuman>();
+
+  party.members.forEach((m, idx) => {
+    const sess = sessionByUid.get(m.uid);
+    const profile = sess?.profile;
+    const selectedChar = profile?.selectedChar || m.selectedChar;
+    const maxHp = selectedChar === 'vanguard' ? 230 : selectedChar === 'medic' ? 210 : 200;
+    humansMap.set(m.uid, {
+      uid: m.uid,
+      displayName: profile?.displayName || m.displayName,
+      teamId: m.teamSide,
+      selectedChar,
+      charSkinId: profile?.charSkinId || m.charSkinId,
+      weaponSkinId: profile?.weaponSkinId || m.weaponSkinId,
+      spawnIndex: idx,
+      hp: maxHp,
+      maxHp,
+      alive: true,
+    });
+  });
+
+  const teamAAi = party.allowAi ? Math.max(0, party.teamASize - teamAMembers.length) : 0;
+  const teamBAi = party.allowAi ? Math.max(0, party.teamBSize - teamBMembers.length) : 0;
+  const aiBotCount = teamAAi + teamBAi;
+
+  const room: MatchRoom = {
+    id: roomId,
+    teamMode: party.teamMode,
+    queueType: party.queueType,
+    mapId: party.mapId,
+    isDuel: false,
+    aiBotCount,
+    humans: humansMap,
+  };
+  matchRooms.set(roomId, room);
+
+  const humanSeeds = Array.from(humansMap.values()).map((h) => ({
+    uid: h.uid,
+    displayName: h.displayName,
+    teamId: h.teamId,
+    selectedChar: h.selectedChar,
+    charSkinId: h.charSkinId,
+    weaponSkinId: h.weaponSkinId,
+    spawnIndex: h.spawnIndex,
+  }));
+
+  for (const h of humansMap.values()) {
+    const sess = sessionByUid.get(h.uid);
+    if (!sess) continue;
+    sess.status = 'in_match';
+    sess.roomId = roomId;
+    sendToUid(h.uid, 'queue:status', { active: false });
+    sendToUid(h.uid, 'match:start', {
+      roomId,
+      teamMode: room.teamMode,
+      queueType: room.queueType,
+      mapId: room.mapId,
+      isDuel: false,
+      isCustomRoom: true,
+      teamASize: party.teamASize,
+      teamBSize: party.teamBSize,
+      allyAiCount: h.teamId === 0 ? teamAAi : teamBAi,
+      enemyAiCount: h.teamId === 0 ? teamBAi : teamAAi,
+      allowAi: party.allowAi,
+      startStyle: party.startStyle,
+      startingArmor: party.startingArmor,
       localUid: h.uid,
       localTeamId: h.teamId,
       aiBotCount,
@@ -532,19 +686,32 @@ async function startServer() {
       if (type === 'party:create') {
         removeFromParty(myUid);
         const code = randomCode('FZ');
-        const teamMode = p.teamMode === '10v10' || p.teamMode === 'squad' || p.teamMode === 'solo' ? p.teamMode : 'squad';
+        const requestedMode = parseTeamMode(p.teamMode, '10v10');
+        const partyMode: TeamMode = requestedMode === 'solo' ? 'squad' : requestedMode;
+        const sizes = normalizeTeamSizes(partyMode, p.teamASize, p.teamBSize);
         const queueType = p.queueType === 'ranked' ? 'ranked' : 'classic';
         const mapId = p.mapId === 'kalahari' || p.mapId === 'alpine' ? p.mapId : 'bermuda';
+        const allowAi = typeof p.allowAi === 'boolean' ? p.allowAi : true;
+        const startStyle: MatchStartStyle = p.startStyle === 'arena' ? 'arena' : 'plane';
+        const armorNum = Math.round(Number(p.startingArmor ?? 0));
+        const startingArmor = (armorNum === 1 || armorNum === 2 || armorNum === 3 ? armorNum : 0) as 0 | 1 | 2 | 3;
+
         const party: PartyRoom = {
           code,
           leaderUid: myUid,
-          teamMode: teamMode === 'solo' ? 'squad' : teamMode,
+          teamMode: partyMode,
           queueType,
           mapId,
+          teamASize: sizes.teamASize,
+          teamBSize: sizes.teamBSize,
+          allowAi,
+          startStyle,
+          startingArmor,
           members: [
             {
               ...sess.profile,
               ready: true,
+              teamSide: 0,
             },
           ],
           messages: [],
@@ -560,18 +727,32 @@ async function startServer() {
         const code = String(p.code || '').trim().toUpperCase();
         const party = parties.get(code);
         if (!party) {
-          sendJson(ws, 'toast:error', { message: 'Không tìm thấy mã phòng đội này.' });
+          sendJson(ws, 'toast:error', { message: 'Không tìm thấy mã phòng này.' });
           return;
         }
-        const maxSize = party.teamMode === '10v10' ? 10 : 4;
-        if (party.members.length >= maxSize && !party.members.some((m) => m.uid === myUid)) {
-          sendJson(ws, 'toast:error', { message: 'Đội đã đủ người.' });
+        const maxRoomSize = party.teamASize + party.teamBSize;
+        if (party.members.length >= maxRoomSize && !party.members.some((m) => m.uid === myUid)) {
+          sendJson(ws, 'toast:error', { message: `Phòng đã đủ ${maxRoomSize} người.` });
           return;
         }
         removeFromParty(myUid);
         sess.partyCode = code;
         if (!party.members.some((m) => m.uid === myUid)) {
-          party.members.push({ ...sess.profile, ready: true });
+          const teamACount = party.members.filter((m) => m.teamSide === 0).length;
+          const teamBCount = party.members.filter((m) => m.teamSide === 1).length;
+          let assignedSide: 0 | 1 = 0;
+          if (!party.allowAi) {
+            if (teamBCount < party.teamBSize && (teamACount >= party.teamASize || teamBCount < teamACount)) {
+              assignedSide = 1;
+            } else if (teamACount < party.teamASize) {
+              assignedSide = 0;
+            } else {
+              assignedSide = 1;
+            }
+          } else {
+            assignedSide = teamACount < party.teamASize ? 0 : 1;
+          }
+          party.members.push({ ...sess.profile, ready: true, teamSide: assignedSide });
         }
         broadcastParty(party);
         broadcastPresence();
@@ -581,6 +762,31 @@ async function startServer() {
       if (type === 'party:leave') {
         removeFromParty(myUid);
         broadcastPresence();
+        return;
+      }
+
+      if (type === 'party:switch_team') {
+        if (!sess.partyCode) return;
+        const party = parties.get(sess.partyCode);
+        if (!party) return;
+        const desiredSide: 0 | 1 = p.teamSide === 1 ? 1 : 0;
+        const targetUid = typeof p.targetUid === 'string' && p.targetUid ? p.targetUid : myUid;
+        if (targetUid !== myUid && party.leaderUid !== myUid) {
+          sendJson(ws, 'toast:error', { message: 'Chỉ chủ phòng mới có thể chuyển đội người khác.' });
+          return;
+        }
+        const member = party.members.find((m) => m.uid === targetUid);
+        if (!member || member.teamSide === desiredSide) return;
+        const targetCount = party.members.filter((m) => m.teamSide === desiredSide).length;
+        const limit = desiredSide === 0 ? party.teamASize : party.teamBSize;
+        if (targetCount >= limit) {
+          sendJson(ws, 'toast:error', {
+            message: `Đội ${desiredSide === 0 ? 'A' : 'B'} đã đủ ${limit} người.`,
+          });
+          return;
+        }
+        member.teamSide = desiredSide;
+        broadcastParty(party);
         return;
       }
 
@@ -604,9 +810,54 @@ async function startServer() {
         if (!sess.partyCode) return;
         const party = parties.get(sess.partyCode);
         if (!party || party.leaderUid !== myUid) return;
-        if (p.teamMode === 'squad' || p.teamMode === '10v10') party.teamMode = p.teamMode;
+
+        if (p.teamMode !== undefined) {
+          const nextMode = parseTeamMode(p.teamMode, party.teamMode);
+          party.teamMode = nextMode === 'solo' ? 'squad' : nextMode;
+          if (party.teamMode !== 'custom') {
+            const sizes = normalizeTeamSizes(party.teamMode);
+            party.teamASize = sizes.teamASize;
+            party.teamBSize = sizes.teamBSize;
+          }
+        }
+        if (p.teamASize !== undefined || p.teamBSize !== undefined) {
+          if (p.teamMode === undefined || p.teamMode === 'custom') {
+            party.teamMode = 'custom';
+          }
+          if (p.teamASize !== undefined) party.teamASize = clampSideSize(p.teamASize, party.teamASize);
+          if (p.teamBSize !== undefined) party.teamBSize = clampSideSize(p.teamBSize, party.teamBSize);
+        }
+        if (typeof p.allowAi === 'boolean') party.allowAi = p.allowAi;
+        if (p.startStyle === 'plane' || p.startStyle === 'arena') party.startStyle = p.startStyle;
+        if (p.startingArmor !== undefined) {
+          const armorNum = Math.round(Number(p.startingArmor));
+          if (armorNum === 0 || armorNum === 1 || armorNum === 2 || armorNum === 3) {
+            party.startingArmor = armorNum;
+          }
+        }
         if (p.queueType === 'classic' || p.queueType === 'ranked') party.queueType = p.queueType;
         if (p.mapId === 'bermuda' || p.mapId === 'kalahari' || p.mapId === 'alpine') party.mapId = p.mapId;
+
+        // Rebalance excess members if a side cap was lowered
+        let teamA = party.members.filter((m) => m.teamSide === 0);
+        let teamB = party.members.filter((m) => m.teamSide === 1);
+        while (teamA.length > party.teamASize && teamB.length < party.teamBSize) {
+          const moved = teamA.pop();
+          if (moved) {
+            moved.teamSide = 1;
+            teamB.push(moved);
+          }
+        }
+        while (teamB.length > party.teamBSize && teamA.length < party.teamASize) {
+          const moved = teamB.pop();
+          if (moved) {
+            moved.teamSide = 0;
+            teamA.push(moved);
+          }
+        }
+        if (teamA.length > party.teamASize) party.teamASize = Math.min(10, teamA.length);
+        if (teamB.length > party.teamBSize) party.teamBSize = Math.min(10, teamB.length);
+
         broadcastParty(party);
         return;
       }
@@ -628,26 +879,22 @@ async function startServer() {
         return;
       }
 
-      if (type === 'party:launch' || type === 'queue:join') {
-        const isPartyLaunch = type === 'party:launch';
+      if (type === 'party:launch') {
         const party = sess.partyCode ? parties.get(sess.partyCode) : null;
-        if (isPartyLaunch && (!party || party.leaderUid !== myUid)) return;
+        if (!party || party.leaderUid !== myUid) return;
+        launchMatchFromParty(party, myUid);
+        return;
+      }
 
-        const teamMode = party
-          ? party.teamMode
-          : p.teamMode === '10v10' || p.teamMode === 'squad' || p.teamMode === 'solo'
-          ? p.teamMode
-          : '10v10';
-        const queueType = party ? party.queueType : p.queueType === 'ranked' ? 'ranked' : 'classic';
-        const mapId = party ? party.mapId : p.mapId === 'kalahari' || p.mapId === 'alpine' ? p.mapId : 'bermuda';
+      if (type === 'queue:join') {
+        const teamMode = parseTeamMode(p.teamMode, '10v10');
+        const sizes = normalizeTeamSizes(teamMode, p.teamASize, p.teamBSize);
+        const queueType = p.queueType === 'ranked' ? 'ranked' : 'classic';
+        const mapId = p.mapId === 'kalahari' || p.mapId === 'alpine' ? p.mapId : 'bermuda';
 
-        const entriesToAdd = party
-          ? party.members.map((m) => ({ uid: m.uid, partyCode: party.code }))
-          : [{ uid: myUid, partyCode: null }];
+        removeUidFromQueues(myUid);
 
-        entriesToAdd.forEach((e) => removeUidFromQueues(e.uid));
-
-        const key = `${teamMode}:${queueType}:${mapId}`;
+        const key = `${teamMode}:${sizes.teamASize}v${sizes.teamBSize}:${queueType}:${mapId}`;
         let bucket = queueBuckets.get(key);
         if (!bucket) {
           bucket = {
@@ -655,6 +902,8 @@ async function startServer() {
             teamMode,
             queueType,
             mapId,
+            teamASize: sizes.teamASize,
+            teamBSize: sizes.teamBSize,
             entries: [],
             countdown: 5,
             timer: null,
@@ -662,17 +911,15 @@ async function startServer() {
           queueBuckets.set(key, bucket);
         }
 
-        for (const e of entriesToAdd) {
-          bucket.entries.push(e);
-          const s = sessionByUid.get(e.uid);
-          if (s) s.status = 'queue';
-        }
+        bucket.entries.push({ uid: myUid, partyCode: null });
+        const s = sessionByUid.get(myUid);
+        if (s) s.status = 'queue';
 
         if (!bucket.timer) {
           bucket.timer = setInterval(() => {
             if (!queueBuckets.has(key)) return;
             bucket!.countdown -= 1;
-            if (bucket!.countdown <= 0 || bucket!.entries.length >= targetTotalForMode(bucket!.teamMode)) {
+            if (bucket!.countdown <= 0 || bucket!.entries.length >= targetTotalForBucket(bucket!)) {
               launchMatchFromBucket(bucket!);
             } else {
               notifyBucketStatus(bucket!);
@@ -815,7 +1062,8 @@ async function startServer() {
 
         if (targetUid && damage > 0) {
           const target = room.humans.get(targetUid);
-          if (target && target.alive) {
+          const attacker = room.humans.get(myUid);
+          if (target && target.alive && (!attacker || target.teamId !== attacker.teamId)) {
             target.hp = Math.max(0, target.hp - damage);
             sendToUid(targetUid, 'match:damaged', {
               attackerUid: myUid,

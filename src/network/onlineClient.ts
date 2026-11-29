@@ -1,4 +1,13 @@
-import { MapId, PartyRoomState, QueueType, RemoteHumanSeed, TeamMode, UserAccount } from '../game/types';
+import {
+  CustomMatchConfig,
+  MapId,
+  MatchStartStyle,
+  PartyRoomState,
+  QueueType,
+  RemoteHumanSeed,
+  TeamMode,
+  UserAccount,
+} from '../game/types';
 
 export interface OnlineUserPresence {
   uid: string;
@@ -36,6 +45,14 @@ export interface OnlineMatchStartEvent {
   queueType: QueueType;
   mapId: MapId;
   isDuel: boolean;
+  isCustomRoom?: boolean;
+  teamASize?: number;
+  teamBSize?: number;
+  allyAiCount?: number;
+  enemyAiCount?: number;
+  allowAi?: boolean;
+  startStyle?: MatchStartStyle;
+  startingArmor?: 0 | 1 | 2 | 3;
   localUid: string;
   localTeamId: number;
   aiBotCount: number;
@@ -176,8 +193,13 @@ class OnlineClient {
     this.send('friend:notify', { toUid, kind });
   }
 
-  public createParty(teamMode: TeamMode, queueType: QueueType, mapId: MapId) {
-    this.send('party:create', { teamMode, queueType, mapId });
+  public createParty(
+    teamMode: TeamMode,
+    queueType: QueueType,
+    mapId: MapId,
+    custom?: Partial<CustomMatchConfig>
+  ) {
+    this.send('party:create', { teamMode, queueType, mapId, ...custom });
   }
 
   public joinParty(code: string) {
@@ -188,11 +210,22 @@ class OnlineClient {
     this.send('party:leave', {});
   }
 
+  public switchPartyTeam(teamSide: 0 | 1, targetUid?: string) {
+    this.send('party:switch_team', { teamSide, targetUid });
+  }
+
   public inviteToParty(toUid: string) {
     this.send('party:invite', { toUid });
   }
 
-  public updatePartyConfig(cfg: Partial<Pick<PartyRoomState, 'teamMode' | 'queueType' | 'mapId'>>) {
+  public updatePartyConfig(
+    cfg: Partial<
+      Pick<
+        PartyRoomState,
+        'teamMode' | 'queueType' | 'mapId' | 'teamASize' | 'teamBSize' | 'allowAi' | 'startStyle' | 'startingArmor'
+      >
+    >
+  ) {
     this.send('party:config', cfg as Record<string, unknown>);
   }
 
@@ -204,8 +237,13 @@ class OnlineClient {
     this.send('party:launch', {});
   }
 
-  public joinQueue(teamMode: TeamMode, queueType: QueueType, mapId: MapId) {
-    this.send('queue:join', { teamMode, queueType, mapId });
+  public joinQueue(
+    teamMode: TeamMode,
+    queueType: QueueType,
+    mapId: MapId,
+    custom?: Partial<Pick<CustomMatchConfig, 'teamASize' | 'teamBSize'>>
+  ) {
+    this.send('queue:join', { teamMode, queueType, mapId, ...custom });
   }
 
   public cancelQueue() {
