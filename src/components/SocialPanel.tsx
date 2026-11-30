@@ -720,6 +720,22 @@ export function SocialPanel({
                         <button
                           type="button"
                           onClick={() =>
+                            onCreateParty('500v500', 'classic', draftMapId, {
+                              teamASize: 500,
+                              teamBSize: 500,
+                              allowAi: true,
+                              startStyle: 'arena',
+                              startingArmor: 3,
+                            })
+                          }
+                          className="rounded-xl border border-amber-400/75 bg-gradient-to-br from-sky-600/30 via-slate-900/60 to-rose-600/30 px-3 py-2 text-left hover:brightness-125 cursor-pointer"
+                        >
+                          <div className="text-xs font-bold text-white">Đại Chiến 500v500</div>
+                          <div className="text-[10px] text-amber-200">1.000 chiến binh cùng lúc!</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
                             onCreateParty('2v2', 'classic', draftMapId, {
                               teamASize: 2,
                               teamBSize: 2,
@@ -747,7 +763,7 @@ export function SocialPanel({
                         </span>
                       </div>
 
-                      <div className="grid grid-cols-7 gap-1">
+                      <div className="grid grid-cols-4 gap-1">
                         {(
                           [
                             { id: '2v2', label: '2v2' },
@@ -756,6 +772,7 @@ export function SocialPanel({
                             { id: '10v10', label: '10v10' },
                             { id: '2v10', label: '2v10' },
                             { id: '1v500', label: '1v500' },
+                            { id: '500v500', label: '500v500' },
                             { id: 'custom', label: 'Tự' },
                           ] as { id: TeamMode; label: string }[]
                         ).map((m) => (
@@ -768,7 +785,7 @@ export function SocialPanel({
                                 const sz = getPresetTeamSizes(m.id);
                                 setDraftTeamA(sz.teamASize);
                                 setDraftTeamB(sz.teamBSize);
-                                if (m.id === '1v500') {
+                                if (m.id === '1v500' || m.id === '500v500') {
                                   setDraftAllowAi(true);
                                   setDraftStartStyle('arena');
                                   setDraftStartingArmor(3);
@@ -789,29 +806,39 @@ export function SocialPanel({
                       <div className="grid grid-cols-2 gap-2">
                         <div className="flex items-center justify-between rounded-lg border border-sky-400/30 bg-sky-500/10 px-3 py-2">
                           <span className="text-xs font-bold text-sky-300">Quân Đội A</span>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1">
                             <button
                               type="button"
                               onClick={() => {
                                 setDraftTeamMode('custom');
-                                setDraftTeamA((v) => Math.max(1, v - 1));
+                                setDraftTeamA((v) => Math.max(1, v - (v > 20 ? 10 : 1)));
                               }}
                               className="h-6 w-6 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
                             >
                               -
                             </button>
-                            <span className="w-6 text-center font-mono-hud text-sm font-bold text-white">
+                            <span className="w-8 text-center font-mono-hud text-sm font-bold text-white">
                               {draftTeamA}
                             </span>
                             <button
                               type="button"
                               onClick={() => {
                                 setDraftTeamMode('custom');
-                                setDraftTeamA((v) => Math.min(10, v + 1));
+                                setDraftTeamA((v) => Math.min(500, v + (v >= 20 ? 10 : 1)));
                               }}
                               className="h-6 w-6 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
                             >
                               +
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDraftTeamMode('custom');
+                                setDraftTeamA(500);
+                              }}
+                              className="rounded bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-bold text-sky-200 hover:bg-sky-500/40 cursor-pointer"
+                            >
+                              500
                             </button>
                           </div>
                         </div>
@@ -1052,7 +1079,7 @@ export function SocialPanel({
 
                         {isLeader ? (
                           <div className="space-y-2.5 border-t border-white/10 pt-3">
-                            <div className="grid grid-cols-7 gap-1">
+                            <div className="grid grid-cols-4 gap-1">
                               {(
                                 [
                                   { id: '2v2', label: '2v2' },
@@ -1061,6 +1088,7 @@ export function SocialPanel({
                                   { id: '10v10', label: '10v10' },
                                   { id: '2v10', label: '2v10' },
                                   { id: '1v500', label: '1v500' },
+                                  { id: '500v500', label: '500v500' },
                                   { id: 'custom', label: 'Tự' },
                                 ] as { id: TeamMode; label: string }[]
                               ).map((m) => (
@@ -1080,7 +1108,7 @@ export function SocialPanel({
                             </div>
 
                             <div className="grid grid-cols-2 gap-1.5">
-                              <div className="flex items-center justify-between rounded-lg border border-sky-400/30 bg-sky-500/10 px-2.5 py-1.5">
+                              <div className="flex items-center justify-between rounded-lg border border-sky-400/30 bg-sky-500/10 px-2 py-1.5">
                                 <span className="text-[11px] font-bold text-sky-300">Đội A</span>
                                 <div className="flex items-center gap-1">
                                   <button
@@ -1088,7 +1116,7 @@ export function SocialPanel({
                                     onClick={() =>
                                       onUpdatePartyConfig({
                                         teamMode: 'custom',
-                                        teamASize: Math.max(1, party.teamASize - 1),
+                                        teamASize: Math.max(1, party.teamASize - (party.teamASize > 20 ? 10 : 1)),
                                         teamBSize: party.teamBSize,
                                       })
                                     }
@@ -1096,7 +1124,7 @@ export function SocialPanel({
                                   >
                                     -
                                   </button>
-                                  <span className="w-5 text-center font-mono-hud text-xs font-bold text-white">
+                                  <span className="w-7 text-center font-mono-hud text-xs font-bold text-white">
                                     {party.teamASize}
                                   </span>
                                   <button
@@ -1104,13 +1132,26 @@ export function SocialPanel({
                                     onClick={() =>
                                       onUpdatePartyConfig({
                                         teamMode: 'custom',
-                                        teamASize: Math.min(10, party.teamASize + 1),
+                                        teamASize: Math.min(500, party.teamASize + (party.teamASize >= 20 ? 10 : 1)),
                                         teamBSize: party.teamBSize,
                                       })
                                     }
                                     className="h-5 w-5 rounded bg-white/10 text-xs font-bold text-white cursor-pointer"
                                   >
                                     +
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdatePartyConfig({
+                                        teamMode: 'custom',
+                                        teamASize: 500,
+                                        teamBSize: party.teamBSize,
+                                      })
+                                    }
+                                    className="rounded bg-sky-500/25 px-1 py-0.5 text-[9px] font-bold text-sky-200 cursor-pointer"
+                                  >
+                                    500
                                   </button>
                                 </div>
                               </div>
@@ -1146,6 +1187,19 @@ export function SocialPanel({
                                     className="h-5 w-5 rounded bg-white/10 text-xs font-bold text-white cursor-pointer"
                                   >
                                     +
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdatePartyConfig({
+                                        teamMode: 'custom',
+                                        teamASize: party.teamASize,
+                                        teamBSize: 500,
+                                      })
+                                    }
+                                    className="rounded bg-rose-500/25 px-1 py-0.5 text-[9px] font-bold text-rose-200 cursor-pointer"
+                                  >
+                                    500
                                   </button>
                                 </div>
                               </div>

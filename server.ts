@@ -28,7 +28,7 @@ interface ClientSession {
   roomId: string | null;
 }
 
-type TeamMode = 'solo' | '2v2' | 'squad' | '5v5' | '10v10' | '2v10' | '1v500' | 'custom';
+type TeamMode = 'solo' | '2v2' | 'squad' | '5v5' | '10v10' | '2v10' | '1v500' | '500v500' | 'custom';
 type MatchStartStyle = 'plane' | 'arena';
 
 interface PartyMember {
@@ -202,6 +202,7 @@ function parseTeamMode(raw: unknown, fallback: TeamMode = '10v10'): TeamMode {
     raw === '10v10' ||
     raw === '2v10' ||
     raw === '1v500' ||
+    raw === '500v500' ||
     raw === 'custom'
   ) {
     return raw;
@@ -209,7 +210,7 @@ function parseTeamMode(raw: unknown, fallback: TeamMode = '10v10'): TeamMode {
   return fallback;
 }
 
-function clampSideSize(raw: unknown, fallback: number, max = 10): number {
+function clampSideSize(raw: unknown, fallback: number, max = 500): number {
   const n = Math.round(Number(raw));
   if (!Number.isFinite(n)) return fallback;
   return Math.max(1, Math.min(max, n));
@@ -226,9 +227,10 @@ function normalizeTeamSizes(
   if (mode === '10v10') return { teamASize: 10, teamBSize: 10 };
   if (mode === '2v10') return { teamASize: 2, teamBSize: 10 };
   if (mode === '1v500') return { teamASize: 1, teamBSize: 500 };
+  if (mode === '500v500') return { teamASize: 500, teamBSize: 500 };
   if (mode === 'custom') {
     return {
-      teamASize: clampSideSize(rawA, 4, 10),
+      teamASize: clampSideSize(rawA, 4, 500),
       teamBSize: clampSideSize(rawB, 4, 500),
     };
   }
@@ -826,7 +828,7 @@ async function startServer() {
           if (p.teamMode === undefined || p.teamMode === 'custom') {
             party.teamMode = 'custom';
           }
-          if (p.teamASize !== undefined) party.teamASize = clampSideSize(p.teamASize, party.teamASize, 10);
+          if (p.teamASize !== undefined) party.teamASize = clampSideSize(p.teamASize, party.teamASize, 500);
           if (p.teamBSize !== undefined) party.teamBSize = clampSideSize(p.teamBSize, party.teamBSize, 500);
         }
         if (typeof p.allowAi === 'boolean') party.allowAi = p.allowAi;
@@ -857,7 +859,7 @@ async function startServer() {
             teamA.push(moved);
           }
         }
-        if (teamA.length > party.teamASize) party.teamASize = Math.min(10, teamA.length);
+        if (teamA.length > party.teamASize) party.teamASize = Math.min(500, teamA.length);
         if (teamB.length > party.teamBSize) party.teamBSize = Math.min(500, teamB.length);
 
         broadcastParty(party);

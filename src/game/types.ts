@@ -73,12 +73,12 @@ export const MAP_PRESETS: MapPreset[] = [
 
 export type CharacterId = 'striker' | 'sprinter' | 'vanguard' | 'assassin' | 'medic' | 'marksman';
 export type CameraMode = 'fpp' | 'tps';
-export type TeamMode = 'solo' | '2v2' | 'squad' | '5v5' | '10v10' | '2v10' | '1v500' | 'custom';
+export type TeamMode = 'solo' | '2v2' | 'squad' | '5v5' | '10v10' | '2v10' | '1v500' | '500v500' | 'custom';
 export type QueueType = 'classic' | 'ranked';
 export type MatchStartStyle = 'plane' | 'arena';
 
 export interface CustomMatchConfig {
-  teamASize: number; // 1..10
+  teamASize: number; // 1..500
   teamBSize: number; // 1..500
   allowAi: boolean;
   startStyle: MatchStartStyle;
@@ -95,8 +95,9 @@ export function getPresetTeamSizes(
   if (mode === '10v10') return { teamASize: 10, teamBSize: 10 };
   if (mode === '2v10') return { teamASize: 2, teamBSize: 10 };
   if (mode === '1v500') return { teamASize: 1, teamBSize: 500 };
+  if (mode === '500v500') return { teamASize: 500, teamBSize: 500 };
   if (mode === 'custom') {
-    const a = Math.max(1, Math.min(10, Math.round(custom?.teamASize ?? 4)));
+    const a = Math.max(1, Math.min(500, Math.round(custom?.teamASize ?? 4)));
     const b = Math.max(1, Math.min(500, Math.round(custom?.teamBSize ?? 4)));
     return { teamASize: a, teamBSize: b };
   }
@@ -110,6 +111,7 @@ export function isTwoTeamGameMode(mode: TeamMode): boolean {
     mode === '10v10' ||
     mode === '2v10' ||
     mode === '1v500' ||
+    mode === '500v500' ||
     mode === 'custom'
   );
 }
@@ -126,7 +128,8 @@ export function getTeamModeLabel(
   if (mode === '10v10') return 'Đội 10v10';
   if (mode === '2v10') return 'Đội 2v10';
   if (mode === '1v500') return 'Sinh Tồn 1v500';
-  const a = Math.max(1, Math.min(10, Math.round(teamASize ?? 4)));
+  if (mode === '500v500') return 'Đại Chiến 500v500';
+  const a = Math.max(1, Math.min(500, Math.round(teamASize ?? 4)));
   const b = Math.max(1, Math.min(500, Math.round(teamBSize ?? 4)));
   return `Tùy Chỉnh ${a}v${b}`;
 }

@@ -692,7 +692,7 @@ export function LobbyOverlay({
               </button>
             </div>
 
-            <div className="grid grid-cols-4 gap-1">
+            <div className="grid grid-cols-3 gap-1">
               {(
                 [
                   { id: 'solo', label: 'Đơn' },
@@ -702,46 +702,50 @@ export function LobbyOverlay({
                   { id: '10v10', label: '10v10' },
                   { id: '2v10', label: '2v10' },
                   { id: '1v500', label: '1v500' },
+                  { id: '500v500', label: '500v500' },
                   { id: 'custom', label: 'Tùy Chỉnh' },
                 ] as { id: TeamMode; label: string }[]
-              ).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => onSelectTeamMode(m.id)}
-                  className={`rounded-lg border px-1.5 py-1.5 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    teamMode === m.id
-                      ? m.id === '1v500'
-                        ? 'border-rose-400 bg-rose-500/25 text-rose-200'
-                        : 'border-sky-400 bg-sky-500/20 text-sky-300'
-                      : m.id === '1v500'
-                      ? 'border-rose-400/35 bg-rose-500/10 text-rose-300 hover:border-rose-400/70'
-                      : 'border-white/10 bg-white/5 text-slate-300 hover:border-white/25'
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
+              ).map((m) => {
+                const isMassMode = m.id === '1v500' || m.id === '500v500';
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => onSelectTeamMode(m.id)}
+                    className={`rounded-lg border px-1.5 py-1.5 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      teamMode === m.id
+                        ? isMassMode
+                          ? 'border-rose-400 bg-rose-500/25 text-rose-200'
+                          : 'border-sky-400 bg-sky-500/20 text-sky-300'
+                        : isMassMode
+                        ? 'border-rose-400/35 bg-rose-500/10 text-rose-300 hover:border-rose-400/70'
+                        : 'border-white/10 bg-white/5 text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
             </div>
 
             {teamMode === 'custom' && (
               <div className="rounded-lg border border-sky-400/30 bg-sky-500/8 px-2.5 py-2 space-y-1.5">
-                <div className="flex items-center justify-between gap-2 text-[11px]">
-                  <div className="flex items-center gap-1.5">
+                <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                  <div className="flex items-center gap-1">
                     <span className="font-bold text-sky-300">Đội A:</span>
                     <button
                       type="button"
                       onClick={() =>
                         onChangeCustomConfig({
                           ...customConfig,
-                          teamASize: Math.max(1, customConfig.teamASize - 1),
+                          teamASize: Math.max(1, customConfig.teamASize - (customConfig.teamASize > 20 ? 10 : 1)),
                         })
                       }
                       className="h-5 w-5 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
                     >
                       -
                     </button>
-                    <span className="w-5 text-center font-mono-hud font-bold text-white">
+                    <span className="w-7 text-center font-mono-hud font-bold text-white">
                       {customConfig.teamASize}
                     </span>
                     <button
@@ -749,12 +753,24 @@ export function LobbyOverlay({
                       onClick={() =>
                         onChangeCustomConfig({
                           ...customConfig,
-                          teamASize: Math.min(10, customConfig.teamASize + 1),
+                          teamASize: Math.min(500, customConfig.teamASize + (customConfig.teamASize >= 20 ? 10 : 1)),
                         })
                       }
                       className="h-5 w-5 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
                     >
                       +
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeCustomConfig({
+                          ...customConfig,
+                          teamASize: 500,
+                        })
+                      }
+                      className="rounded bg-sky-500/25 px-1 py-0.5 text-[10px] font-bold text-sky-200 hover:bg-sky-500/40 cursor-pointer"
+                    >
+                      500
                     </button>
                   </div>
                   <span className="font-bold text-slate-400">vs</span>
@@ -795,7 +811,7 @@ export function LobbyOverlay({
                           teamBSize: 500,
                         })
                       }
-                      className="rounded bg-rose-500/25 px-1.5 py-0.5 text-[10px] font-bold text-rose-200 hover:bg-rose-500/40 cursor-pointer"
+                      className="rounded bg-rose-500/25 px-1 py-0.5 text-[10px] font-bold text-rose-200 hover:bg-rose-500/40 cursor-pointer"
                     >
                       500
                     </button>
@@ -837,7 +853,7 @@ export function LobbyOverlay({
               className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/12 px-2.5 py-1.5 text-[11px] font-bold text-amber-300 hover:bg-amber-500/20 cursor-pointer"
             >
               <Users className="h-3.5 w-3.5 shrink-0" />
-              <span>Phòng Tùy Chỉnh (1v500 · 10v10 Không AI · 2v10)</span>
+              <span>Phòng Tùy Chỉnh (500v500 · 1v500 · 10v10)</span>
             </button>
 
             <div className="grid grid-cols-2 gap-1.5">

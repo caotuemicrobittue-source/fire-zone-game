@@ -228,6 +228,11 @@ export function HUD({
                   </div>
                 </div>
               ))}
+              {hud.allyAliveCount - 1 > hud.teammates.length && (
+                <div className="col-span-2 text-center text-[10px] font-semibold text-sky-300/85 pt-0.5 border-t border-white/10">
+                  +{hud.allyAliveCount - 1 - hud.teammates.length} đồng đội khác đang chiến đấu
+                </div>
+              )}
             </div>
           )}
         </div>

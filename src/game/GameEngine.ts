@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { soundEngine } from './audio';
 import {
   animateWeaponSkinGroup,
@@ -128,7 +129,8 @@ interface BotActor {
   id: string;
   name: string;
   teamId: number;
-  rig: CharacterRig;
+  rig: CharacterRig | null;
+  instanceIdx: number;
   hp: number;
   maxHp: number;
   vestLevel: number;
@@ -136,6 +138,9 @@ interface BotActor {
   helmetLevel: number;
   helmetDurability: number;
   weaponId: WeaponId;
+  primaryWeaponId: WeaponId;
+  secondaryWeaponId: WeaponId;
+  isSniper: boolean;
   alive: boolean;
   parachuting: boolean;
   position: THREE.Vector3;
@@ -153,15 +158,39 @@ interface BotActor {
   reactionTimer: number;
   hadLosLastFrame: boolean;
   equippedVisualId: WeaponId;
-  weaponMesh: THREE.Group;
+  weaponMesh: THREE.Group | null;
   meleeSwingTimer: number;
   medkits: number;
   isHealing: boolean;
   healTimer: number;
+  healCooldown: number;
+  sniperRepositionTimer: number;
   placedGlooIds: { id: number; timer: number }[];
+  cachedTargetIdx: number;
+  cachedTargetDist: number;
+  cachedHasLos: boolean;
+  cachedSepX: number;
+  cachedSepZ: number;
+  isSprinting: boolean;
 }
 
-const BOT_VISION_RANGE = 36;
+interface SwarmRenderer {
+  count: number;
+  torso: THREE.InstancedMesh;
+  accent: THREE.InstancedMesh;
+  head: THREE.InstancedMesh;
+  leftLeg: THREE.InstancedMesh;
+  rightLeg: THREE.InstancedMesh;
+  armsWeapon: THREE.InstancedMesh;
+  shadow: THREE.InstancedMesh;
+  chute: THREE.InstancedMesh;
+  marker: THREE.InstancedMesh;
+  geometries: THREE.BufferGeometry[];
+  materials: THREE.Material[];
+}
+
+const BOT_VISION_RANGE = 38;
+const BOT_SNIPER_VISION_RANGE = 82;
 const BOT_CLOSE_AWARENESS_RANGE = 5.5;
 const BOT_GUNSHOT_HEAR_RANGE = 26;
 const BOT_VISION_COS_HALF_FOV = 0.54; // ~114° forward vision cone
@@ -229,6 +258,16 @@ const _camOffset = new THREE.Vector3();
 const _lookTarget = new THREE.Vector3();
 const _projVec = new THREE.Vector3();
 const _ndc = new THREE.Vector2();
+const _instPos = new THREE.Vector3();
+const _instQuat = new THREE.Quaternion();
+const _instScale = new THREE.Vector3(1, 1, 1);
+const _instMat = new THREE.Matrix4();
+const _instEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+const _instColor = new THREE.Color();
+const _zeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
+const SWARM_GRID_DIM = 18;
+const SWARM_CELL_SIZE = 17;
+const SWARM_GRID_HALF = (SWARM_GRID_DIM * SWARM_CELL_SIZE) / 2;
 
 export class GameEngine {
   private container: HTMLElement;
@@ -374,7 +413,13 @@ export class GameEngine {
   private bots: BotActor[] = [];
   private pendingEnemyReserves = 0;
   private enemyReserveSpawnIdx = 0;
-  private maxActiveEnemies = 36;
+  private maxActiveEnemies = 1000;
+  private swarmRenderer: SwarmRenderer | null = null;
+  private swarmFrameTick = 0;
+  private lastBotGunshotSoundAt = -10;
+  private spatialGridCells: number[][] = Array.from({ length: SWARM_GRID_DIM * SWARM_GRID_DIM }, () => []);
+  private aliveAllyIndices: number[] = [];
+  private aliveEnemyIndices: number[] = [];
   private lootDrops: LootDrop[] = [];
   private tracers: BulletTracer[] = [];
   private headshotBursts: HeadshotBurst[] = [];
@@ -807,7 +852,11 @@ export class GameEngine {
     this.clearLobbyTeammates();
     this.clearMatchEntities();
 
-    const isSwarmMode = this.teamMode === '1v500' || this.activeTeamBSize >= 100;
+    const isSwarmMode =
+      this.teamMode === '1v500' ||
+      this.teamMode === '500v500' ||
+      this.activeTeamASize >= 100 ||
+      this.activeTeamBSize >= 100;
     const preset = CHARACTER_PRESETS.find((c) => c.id === this.selectedCharId) || CHARACTER_PRESETS[0];
     this.maxHp = 200 + preset.maxHpBonus;
     this.hp = this.maxHp;
@@ -929,6 +978,9 @@ export class GameEngine {
     if (isArenaStart) {
       let sx = -24;
       let sz = 0;
+      const isTwoMassiveArmies =
+        !onlineConfig &&
+        (this.teamMode === '500v500' || (this.activeTeamASize >= 20 && this.activeTeamBSize >= 20));
       if (onlineConfig) {
         const localSeed = onlineConfig.humans.find((h) => h.uid === onlineConfig.localUid);
         const localTeam = onlineConfig.localTeamId;
@@ -948,6 +1000,9 @@ export class GameEngine {
             ? -6
             : 6
           : (slot - 2) * 3.8;
+      } else if (isTwoMassiveArmies) {
+        sx = -34;
+        sz = 0;
       } else if (isSwarmMode) {
         sx = 0;
         sz = 0;
@@ -959,13 +1014,15 @@ export class GameEngine {
       this.playerPos.set(sx, sy, sz);
       this.playerVelY = 0;
       this.playerGrounded = true;
-      this.playerYaw = isSwarmMode ? 0 : Math.atan2(-sx, -sz);
+      this.playerYaw = isTwoMassiveArmies ? Math.PI / 2 : isSwarmMode ? 0 : Math.atan2(-sx, -sz);
       this.cameraPitch = 0;
       this.planeGroup.visible = false;
       this.playerRig.parachuteGroup.visible = false;
       this.phase = 'combat';
       const title = onlineConfig?.isDuel
         ? 'SOLO 1V1 VỚI BẠN — CHIẾN ĐẤU NGAY!'
+        : isTwoMassiveArmies
+        ? `${getTeamModeLabel(this.teamMode, this.activeTeamASize, this.activeTeamBSize).toUpperCase()} — ĐẠI CHIẾN ${this.activeTeamASize} VS ${this.activeTeamBSize}!`
         : isSwarmMode
         ? `${getTeamModeLabel(this.teamMode, this.activeTeamASize, this.activeTeamBSize).toUpperCase()} — TIÊU DIỆT ${this.activeTeamBSize} KẺ ĐỊCH!`
         : `${getTeamModeLabel(this.teamMode, this.activeTeamASize, this.activeTeamBSize).toUpperCase()} — CHIẾN ĐẤU NGAY!`;
@@ -1035,11 +1092,16 @@ export class GameEngine {
         bot.repathTimer = 0.4 + Math.random() * 1.4;
         bot.velocityY = -6.2 - Math.random() * 2.2;
         bot.parachuting = true;
-        bot.rig.root.visible = true;
-        bot.rig.parachuteGroup.visible = true;
-        bot.rig.root.position.copy(bot.position);
+        if (bot.rig) {
+          bot.rig.root.visible = true;
+          bot.rig.parachuteGroup.visible = true;
+          bot.rig.root.position.copy(bot.position);
+        } else if (bot.instanceIdx >= 0) {
+          this.updateSwarmBotTransform(bot, 0);
+        }
         tmIdx += 1;
       }
+      this.flushSwarmMatrices();
 
       this.setAnnouncement('ĐANG NHẢY DÙ — DÙNG WASD ĐỂ LÁI HƯỚNG ĐÁP!');
       this.requestPointerLock();
@@ -1435,12 +1497,13 @@ export class GameEngine {
     }
     this.remotePlayers.clear();
     for (const bot of this.bots) {
-      this.scene.remove(bot.rig.root);
+      if (bot.rig) this.scene.remove(bot.rig.root);
     }
+    this.disposeSwarmRenderer();
     this.bots = [];
     this.pendingEnemyReserves = 0;
     this.enemyReserveSpawnIdx = 0;
-    this.maxActiveEnemies = 36;
+    this.maxActiveEnemies = 1000;
     for (const drop of this.lootDrops) {
       this.scene.remove(drop.mesh);
     }
@@ -1674,22 +1737,261 @@ export class GameEngine {
     });
   }
 
+  private mergeSwarmGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+    const normalized = parts.map((g) => (g.index ? g.toNonIndexed() : g));
+    const merged = mergeGeometries(normalized, false);
+    for (const g of normalized) g.dispose();
+    for (const p of parts) p.dispose();
+    return merged;
+  }
+
+  private initSwarmRenderer(count: number) {
+    this.disposeSwarmRenderer();
+    const geometries: THREE.BufferGeometry[] = [];
+    const materials: THREE.Material[] = [];
+
+    // 1. Torso + Waist + Backpack + Vest silhouette
+    const pelvis = new THREE.BoxGeometry(0.42, 0.2, 0.24);
+    pelvis.translate(0, 0.9, 0);
+    const chest = new THREE.BoxGeometry(0.48, 0.52, 0.28);
+    chest.translate(0, 1.24, 0);
+    const pack = new THREE.BoxGeometry(0.3, 0.36, 0.14);
+    pack.translate(0, 1.24, -0.2);
+    const vest = new THREE.BoxGeometry(0.51, 0.36, 0.32);
+    vest.translate(0, 1.25, 0);
+    const torsoGeo = this.mergeSwarmGeometries([pelvis, chest, pack, vest]);
+    geometries.push(torsoGeo);
+
+    // 2. Team accent (chest stripe + helmet visor + gun accent)
+    const stripe = new THREE.BoxGeometry(0.5, 0.08, 0.3);
+    stripe.translate(0, 1.35, 0);
+    const visor = new THREE.BoxGeometry(0.24, 0.06, 0.06);
+    visor.translate(0, 1.72, 0.15);
+    const cap = new THREE.SphereGeometry(0.19, 8, 6, 0, Math.PI * 2, 0, Math.PI * 0.56);
+    cap.translate(0, 1.72, 0);
+    const accentGeo = this.mergeSwarmGeometries([stripe, visor, cap]);
+    geometries.push(accentGeo);
+
+    // 3. Head + Neck
+    const neck = new THREE.CylinderGeometry(0.075, 0.085, 0.12, 7);
+    neck.translate(0, 1.52, 0);
+    const skull = new THREE.SphereGeometry(0.165, 8, 7);
+    skull.translate(0, 1.7, 0);
+    const headGeo = this.mergeSwarmGeometries([neck, skull]);
+    geometries.push(headGeo);
+
+    // 4. Left & Right Leg (pivoted at local origin = hip joint so X-rotation swings leg)
+    const makeLegGeo = () => {
+      const thigh = new THREE.BoxGeometry(0.17, 0.42, 0.19);
+      thigh.translate(0, -0.21, 0);
+      const shin = new THREE.BoxGeometry(0.14, 0.34, 0.16);
+      shin.translate(0, -0.58, 0);
+      const boot = new THREE.BoxGeometry(0.16, 0.12, 0.24);
+      boot.translate(0, -0.78, 0.04);
+      return this.mergeSwarmGeometries([thigh, shin, boot]);
+    };
+    const leftLegGeo = makeLegGeo();
+    const rightLegGeo = makeLegGeo();
+    geometries.push(leftLegGeo, rightLegGeo);
+
+    // 5. Bent Arms + Simplified Rifle
+    const rightArm = new THREE.BoxGeometry(0.14, 0.14, 0.44);
+    rightArm.translate(0.24, 1.24, 0.18);
+    const leftArm = new THREE.BoxGeometry(0.13, 0.13, 0.42);
+    leftArm.translate(-0.18, 1.22, 0.22);
+    const gunBody = new THREE.BoxGeometry(0.07, 0.11, 0.52);
+    gunBody.translate(0.16, 1.24, 0.42);
+    const gunBarrel = new THREE.CylinderGeometry(0.022, 0.022, 0.34, 6);
+    gunBarrel.rotateX(Math.PI / 2);
+    gunBarrel.translate(0.16, 1.26, 0.78);
+    const armsWeaponGeo = this.mergeSwarmGeometries([rightArm, leftArm, gunBody, gunBarrel]);
+    geometries.push(armsWeaponGeo);
+
+    // 6. Contact Shadow
+    const shadowGeo = new THREE.PlaneGeometry(0.95, 0.95);
+    shadowGeo.rotateX(-Math.PI / 2);
+    shadowGeo.translate(0, 0.03, 0);
+    geometries.push(shadowGeo);
+
+    // 7. Parachute Dome
+    const chuteGeo = new THREE.SphereGeometry(1.45, 9, 5, 0, Math.PI * 2, 0, Math.PI * 0.52);
+    chuteGeo.translate(0, 3.1, 0);
+    geometries.push(chuteGeo);
+
+    // 8. Ally Marker Diamond
+    const markerGeo = new THREE.OctahedronGeometry(0.14, 0);
+    markerGeo.translate(0, 2.22, 0);
+    geometries.push(markerGeo);
+
+    const torsoMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.55, metalness: 0.15 });
+    const accentMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.35, metalness: 0.35 });
+    const headMat = new THREE.MeshStandardMaterial({ color: 0xd9a077, roughness: 0.65 });
+    const legMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.65 });
+    const armsWeaponMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.42, metalness: 0.45 });
+    const shadowMat = new THREE.MeshBasicMaterial({
+      map: this.shadowTex,
+      transparent: true,
+      opacity: 0.52,
+      depthWrite: false,
+    });
+    const chuteMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+      roughness: 0.68,
+    });
+    const markerMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+    materials.push(torsoMat, accentMat, headMat, legMat, armsWeaponMat, shadowMat, chuteMat, markerMat);
+
+    const makeInst = (geo: THREE.BufferGeometry, mat: THREE.Material) => {
+      const m = new THREE.InstancedMesh(geo, mat, count);
+      m.frustumCulled = false;
+      m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      for (let i = 0; i < count; i++) {
+        m.setMatrixAt(i, _zeroMat);
+      }
+      this.scene.add(m);
+      return m;
+    };
+
+    this.swarmRenderer = {
+      count,
+      torso: makeInst(torsoGeo, torsoMat),
+      accent: makeInst(accentGeo, accentMat),
+      head: makeInst(headGeo, headMat),
+      leftLeg: makeInst(leftLegGeo, legMat),
+      rightLeg: makeInst(rightLegGeo, legMat),
+      armsWeapon: makeInst(armsWeaponGeo, armsWeaponMat),
+      shadow: makeInst(shadowGeo, shadowMat),
+      chute: makeInst(chuteGeo, chuteMat),
+      marker: makeInst(markerGeo, markerMat),
+      geometries,
+      materials,
+    };
+  }
+
+  private disposeSwarmRenderer() {
+    if (!this.swarmRenderer) return;
+    const sr = this.swarmRenderer;
+    this.scene.remove(sr.torso, sr.accent, sr.head, sr.leftLeg, sr.rightLeg, sr.armsWeapon, sr.shadow, sr.chute, sr.marker);
+    for (const g of sr.geometries) g.dispose();
+    for (const m of sr.materials) m.dispose();
+    this.swarmRenderer = null;
+  }
+
+  private hideSwarmInstance(idx: number) {
+    const sr = this.swarmRenderer;
+    if (!sr || idx < 0 || idx >= sr.count) return;
+    sr.torso.setMatrixAt(idx, _zeroMat);
+    sr.accent.setMatrixAt(idx, _zeroMat);
+    sr.head.setMatrixAt(idx, _zeroMat);
+    sr.leftLeg.setMatrixAt(idx, _zeroMat);
+    sr.rightLeg.setMatrixAt(idx, _zeroMat);
+    sr.armsWeapon.setMatrixAt(idx, _zeroMat);
+    sr.shadow.setMatrixAt(idx, _zeroMat);
+    sr.chute.setMatrixAt(idx, _zeroMat);
+    sr.marker.setMatrixAt(idx, _zeroMat);
+  }
+
+  private updateSwarmBotTransform(bot: BotActor, legSwing: number) {
+    const sr = this.swarmRenderer;
+    const idx = bot.instanceIdx;
+    if (!sr || idx < 0 || idx >= sr.count) return;
+
+    if (!bot.alive || (bot.parachuting && bot.teamId === 0 && this.phase === 'plane')) {
+      this.hideSwarmInstance(idx);
+      return;
+    }
+
+    const crouchY = bot.isHealing ? -0.22 : 0;
+    _instPos.set(bot.position.x, bot.position.y + crouchY, bot.position.z);
+    _instEuler.set(0, bot.yaw, 0, 'YXZ');
+    _instQuat.setFromEuler(_instEuler);
+    _instScale.set(1, 1, 1);
+    _instMat.compose(_instPos, _instQuat, _instScale);
+
+    sr.torso.setMatrixAt(idx, _instMat);
+    sr.accent.setMatrixAt(idx, _instMat);
+    sr.head.setMatrixAt(idx, _instMat);
+    sr.armsWeapon.setMatrixAt(idx, _instMat);
+
+    if (bot.parachuting) {
+      sr.chute.setMatrixAt(idx, _instMat);
+      sr.shadow.setMatrixAt(idx, _zeroMat);
+    } else {
+      sr.chute.setMatrixAt(idx, _zeroMat);
+      _instPos.set(bot.position.x, bot.position.y, bot.position.z);
+      _instMat.compose(_instPos, _instQuat, _instScale);
+      sr.shadow.setMatrixAt(idx, _instMat);
+    }
+
+    if (bot.teamId === 0) {
+      sr.marker.setMatrixAt(idx, _instMat);
+    } else {
+      sr.marker.setMatrixAt(idx, _zeroMat);
+    }
+
+    const cosY = Math.cos(bot.yaw);
+    const sinY = Math.sin(bot.yaw);
+    const hipY = bot.position.y + 0.84 + crouchY;
+
+    // Left leg (+0.14 on local X)
+    _instPos.set(bot.position.x + cosY * 0.14, hipY, bot.position.z - sinY * 0.14);
+    _instEuler.set(legSwing, bot.yaw, 0, 'YXZ');
+    _instQuat.setFromEuler(_instEuler);
+    _instMat.compose(_instPos, _instQuat, _instScale);
+    sr.leftLeg.setMatrixAt(idx, _instMat);
+
+    // Right leg (-0.14 on local X)
+    _instPos.set(bot.position.x - cosY * 0.14, hipY, bot.position.z + sinY * 0.14);
+    _instEuler.set(-legSwing, bot.yaw, 0, 'YXZ');
+    _instQuat.setFromEuler(_instEuler);
+    _instMat.compose(_instPos, _instQuat, _instScale);
+    sr.rightLeg.setMatrixAt(idx, _instMat);
+  }
+
+  private flushSwarmMatrices() {
+    const sr = this.swarmRenderer;
+    if (!sr) return;
+    sr.torso.instanceMatrix.needsUpdate = true;
+    sr.accent.instanceMatrix.needsUpdate = true;
+    sr.head.instanceMatrix.needsUpdate = true;
+    sr.leftLeg.instanceMatrix.needsUpdate = true;
+    sr.rightLeg.instanceMatrix.needsUpdate = true;
+    sr.armsWeapon.instanceMatrix.needsUpdate = true;
+    sr.shadow.instanceMatrix.needsUpdate = true;
+    sr.chute.instanceMatrix.needsUpdate = true;
+    sr.marker.instanceMatrix.needsUpdate = true;
+  }
+
+  private isSniperWeapon(id: WeaponId): boolean {
+    return id === 'awm' || id === 'svd' || id === 'barrett' || id === 'woodpecker';
+  }
+
   private spawnBots(count: number, allyAiCount = 0, enemyAiCount?: number, arenaStart = false) {
-    const botWeapons: WeaponId[] = ['scar', 'ak47', 'groza', 'm4a1', 'famas', 'woodpecker', 'mp40', 'vector', 'ump', 'p90', 'thompson', 'm1887', 'spas12', 'minigun', 'desert_eagle'];
+    const botWeapons: WeaponId[] = ['scar', 'ak47', 'groza', 'm4a1', 'famas', 'mp40', 'vector', 'ump', 'p90', 'thompson', 'm1887', 'spas12', 'minigun', 'desert_eagle'];
+    const sniperWeapons: WeaponId[] = ['awm', 'svd', 'barrett', 'woodpecker'];
+    const cqcBackups: WeaponId[] = ['mp40', 'ump', 'vector', 'desert_eagle'];
     const suitColors = [0x334155, 0x3f3f46, 0x1e3a5f, 0x4c1d95, 0x365314, 0x7f1d1d];
     const accentColors = [0xef4444, 0xf97316, 0x14b8a6, 0xa855f7, 0xeab308];
-    const teammateWeapons: WeaponId[] = ['scar', 'groza', 'm4a1', 'famas', 'mp40', 'ak47', 'vector', 'thompson', 'barrett'];
+    const teammateWeapons: WeaponId[] = ['scar', 'groza', 'm4a1', 'famas', 'mp40', 'ak47', 'vector', 'thompson'];
     const twoTeam = this.isTwoTeamMode();
     const teammateCount = Math.max(0, Math.min(count, allyAiCount));
     const requestedEnemies =
       enemyAiCount !== undefined ? Math.max(0, enemyAiCount) : Math.max(0, count - teammateCount);
-    const MAX_ACTIVE_ENEMIES = 36;
-    const activeEnemyCount = Math.min(requestedEnemies, MAX_ACTIVE_ENEMIES);
-    this.maxActiveEnemies = MAX_ACTIVE_ENEMIES;
-    this.pendingEnemyReserves = Math.max(0, requestedEnemies - activeEnemyCount);
+
+    // Spawn all requested allies & enemies simultaneously in a single wave
+    const activeEnemyCount = requestedEnemies;
+    this.maxActiveEnemies = requestedEnemies;
+    this.pendingEnemyReserves = 0;
     this.enemyReserveSpawnIdx = activeEnemyCount;
     const totalToSpawn = teammateCount + activeEnemyCount;
-    const isSwarmRing = requestedEnemies >= 40;
+    const isTwoMassiveArmies = arenaStart && teammateCount >= 20 && activeEnemyCount >= 20;
+    const isSwarmRing = !isTwoMassiveArmies && activeEnemyCount >= 40;
+    const useSwarmRenderer = totalToSpawn > 40;
+
+    if (useSwarmRenderer) {
+      this.initSwarmRenderer(totalToSpawn);
+    }
 
     // Precompute shared drop anchors and synchronized altitudes per enemy team
     const teamAnchors = new Map<number, { x: number; z: number; startY: number; yaw: number }>();
@@ -1711,6 +2013,8 @@ export class GameEngine {
       }
     }
 
+    const maxSafeR = ISLAND_RADIUS - 12;
+
     for (let i = 0; i < totalToSpawn; i++) {
       const isTeammate = i < teammateCount;
       let teamId = i + 1;
@@ -1726,18 +2030,40 @@ export class GameEngine {
       teamMemberCounts.set(teamId, teamSlot + 1);
 
       const id = `bot_${i}`;
-      const name = isTeammate ? `[ĐỘI] ${TEAMMATE_NAMES[i % TEAMMATE_NAMES.length]}` : BOT_NAMES[i % BOT_NAMES.length];
+      const name = isTeammate
+        ? `[ĐỘI] ${TEAMMATE_NAMES[i % TEAMMATE_NAMES.length]}${teammateCount > 15 ? ` #${teamSlot + 1}` : ''}`
+        : `${BOT_NAMES[i % BOT_NAMES.length]}${activeEnemyCount > 25 ? ` #${teamSlot + 1}` : ''}`;
 
       let bx: number;
       let bz: number;
       let startY: number;
       let initialYaw = Math.random() * Math.PI * 2;
 
-      if (arenaStart && isSwarmRing && !isTeammate) {
-        const ringAng = (teamSlot / Math.max(1, activeEnemyCount)) * Math.PI * 2 + Math.random() * 0.35;
-        const ringDist = 34 + (teamSlot % 4) * 14 + Math.random() * 10;
-        bx = THREE.MathUtils.clamp(Math.cos(ringAng) * ringDist, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14);
-        bz = THREE.MathUtils.clamp(Math.sin(ringAng) * ringDist, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14);
+      if (isTwoMassiveArmies) {
+        // West vs East pitched battle formation (all allies & enemies spawned simultaneously)
+        const sideTotal = isTeammate ? teammateCount : activeEnemyCount;
+        const tNorm = (teamSlot + 0.5) / Math.max(1, sideTotal);
+        // Deterministic quasi-random spiral inside semicircle so 500 bots per side spread evenly without overlapping
+        const semiAng = (Math.PI * (0.56 + 0.88 * ((teamSlot * 0.61803398875) % 1))) + (isTeammate ? 0 : Math.PI);
+        const rad = 16 + Math.sqrt(tNorm) * (maxSafeR - 18);
+        bx = Math.cos(semiAng) * rad;
+        bz = Math.sin(semiAng) * rad;
+        // Keep a clear center no-man's-land strip between armies
+        if (isTeammate && bx > -12) bx = -12 - Math.random() * 18;
+        if (!isTeammate && bx < 12) bx = 12 + Math.random() * 18;
+        const rNow = Math.hypot(bx, bz);
+        if (rNow > maxSafeR) {
+          bx *= maxSafeR / rNow;
+          bz *= maxSafeR / rNow;
+        }
+        startY = groundHeightAt(bx, bz, this.mapId);
+        initialYaw = isTeammate ? Math.PI / 2 : -Math.PI / 2;
+      } else if (arenaStart && isSwarmRing && !isTeammate) {
+        // 1v500: all 500 enemies distributed across concentric rings around the island at once
+        const ringAng = teamSlot * 2.3999632 + Math.random() * 0.2;
+        const ringDist = 28 + Math.sqrt((teamSlot + 0.5) / Math.max(1, activeEnemyCount)) * (maxSafeR - 30);
+        bx = THREE.MathUtils.clamp(Math.cos(ringAng) * ringDist, -maxSafeR, maxSafeR);
+        bz = THREE.MathUtils.clamp(Math.sin(ringAng) * ringDist, -maxSafeR, maxSafeR);
         startY = groundHeightAt(bx, bz, this.mapId);
         initialYaw = Math.atan2(-bx, -bz);
       } else if (arenaStart) {
@@ -1747,25 +2073,17 @@ export class GameEngine {
         initialYaw = Math.atan2(-bx, -bz);
       } else if (isTeammate) {
         const ang = (i / Math.max(1, teammateCount)) * Math.PI * 2;
-        const dist = 6 + (i % 4) * 2;
+        const dist = 6 + (i % 6) * 2.5;
         bx = Math.cos(ang) * dist;
         bz = Math.sin(ang) * dist;
         startY = 34 + Math.random() * 18;
       } else if ((twoTeam || this.teamMode === 'squad') && teamAnchors.has(teamId)) {
         const anchor = teamAnchors.get(teamId)!;
-        const spreadAng = (teamSlot / Math.max(1, totalToSpawn)) * Math.PI * 2 + Math.random() * 0.9;
-        const spreadDist = 14 + (teamSlot % 4) * 11 + Math.random() * 14;
-        bx = THREE.MathUtils.clamp(
-          anchor.x + Math.cos(spreadAng) * spreadDist,
-          -ISLAND_RADIUS + 14,
-          ISLAND_RADIUS - 14
-        );
-        bz = THREE.MathUtils.clamp(
-          anchor.z + Math.sin(spreadAng) * spreadDist,
-          -ISLAND_RADIUS + 14,
-          ISLAND_RADIUS - 14
-        );
-        startY = anchor.startY + (teamSlot % 4) * 2.2;
+        const spreadAng = teamSlot * 2.3999632 + Math.random() * 0.4;
+        const spreadDist = activeEnemyCount > 40 ? 10 + Math.sqrt((teamSlot + 1) / activeEnemyCount) * 75 : 14 + (teamSlot % 4) * 11 + Math.random() * 14;
+        bx = THREE.MathUtils.clamp(anchor.x + Math.cos(spreadAng) * spreadDist, -maxSafeR, maxSafeR);
+        bz = THREE.MathUtils.clamp(anchor.z + Math.sin(spreadAng) * spreadDist, -maxSafeR, maxSafeR);
+        startY = anchor.startY + (teamSlot % 5) * 2.0;
         initialYaw = Math.atan2(-bx, -bz) + (Math.random() - 0.5) * 0.8;
       } else {
         const ang = (i / Math.max(1, totalToSpawn)) * Math.PI * 2 + Math.random() * 0.55;
@@ -1775,71 +2093,111 @@ export class GameEngine {
         startY = 34 + Math.random() * 18;
       }
 
-      const rig = createCharacterModel(
-        isTeammate
-          ? 0x0f172a
-          : twoTeam
-            ? 0x450a0a
-            : suitColors[(this.teamMode === 'squad' ? teamId : i) % suitColors.length],
-        isTeammate
-          ? 0x38bdf8
-          : twoTeam
-            ? 0xef4444
-            : accentColors[(this.teamMode === 'squad' ? teamId : i) % accentColors.length],
-        0xd9a077,
-        this.shadowTex,
-        id,
-        isTeammate
-      );
-      const wId = isTeammate ? teammateWeapons[i % teammateWeapons.length] : botWeapons[i % botWeapons.length];
-      const wMesh = createWeaponModel(wId);
-      rig.weaponMount.add(wMesh);
-      rig.parachuteGroup.visible = !arenaStart;
-
+      // ~25% of bots deploy as Sniper Specialists with a CQC secondary backup
+      const isSniper = i % 4 === 2;
+      const primaryWId: WeaponId = isSniper
+        ? sniperWeapons[Math.floor(i / 4) % sniperWeapons.length]
+        : isTeammate
+        ? teammateWeapons[i % teammateWeapons.length]
+        : botWeapons[i % botWeapons.length];
+      const secondaryWId: WeaponId = cqcBackups[i % cqcBackups.length];
+      const wId = primaryWId;
       const vestLv = isTeammate ? 2 : i % 3 === 0 ? 2 : i % 2 === 0 ? 1 : 0;
-      rig.vestMesh.visible = vestLv > 0;
-      rig.helmetMesh.visible = isTeammate || i % 3 === 0;
+      const helmetLv = isTeammate || isSniper || i % 3 === 0 ? 1 : 0;
 
-      rig.root.position.set(bx, startY, bz);
-      if (isTeammate && !arenaStart) {
-        rig.root.visible = false;
+      const suitHex = isTeammate
+        ? 0x0f172a
+        : twoTeam
+          ? 0x450a0a
+          : suitColors[(this.teamMode === 'squad' ? teamId : i) % suitColors.length];
+      const accentHex = isTeammate
+        ? 0x38bdf8
+        : twoTeam
+          ? 0xef4444
+          : accentColors[(this.teamMode === 'squad' ? teamId : i) % accentColors.length];
+
+      let rig: CharacterRig | null = null;
+      let wMesh: THREE.Group | null = null;
+      let instanceIdx = -1;
+
+      if (useSwarmRenderer && this.swarmRenderer) {
+        instanceIdx = i;
+        const sr = this.swarmRenderer;
+        _instColor.setHex(suitHex);
+        sr.torso.setColorAt(i, _instColor);
+        sr.leftLeg.setColorAt(i, _instColor);
+        sr.rightLeg.setColorAt(i, _instColor);
+        _instColor.setHex(accentHex);
+        sr.accent.setColorAt(i, _instColor);
+        sr.chute.setColorAt(i, _instColor);
+        _instColor.setHex(0x1e293b);
+        sr.armsWeapon.setColorAt(i, _instColor);
+      } else {
+        rig = createCharacterModel(suitHex, accentHex, 0xd9a077, this.shadowTex, id, isTeammate);
+        wMesh = createWeaponModel(wId);
+        rig.weaponMount.add(wMesh);
+        rig.parachuteGroup.visible = !arenaStart;
+        rig.vestMesh.visible = vestLv > 0;
+        rig.helmetMesh.visible = helmetLv > 0;
+        rig.root.position.set(bx, startY, bz);
+        if (isTeammate && !arenaStart) {
+          rig.root.visible = false;
+        }
+        this.scene.add(rig.root);
       }
-      this.scene.add(rig.root);
 
-      this.bots.push({
+      const initialMoveTarget = isTwoMassiveArmies
+        ? new THREE.Vector3(
+            THREE.MathUtils.clamp(isTeammate ? 14 + Math.random() * 48 : -14 - Math.random() * 48, -maxSafeR, maxSafeR),
+            0,
+            THREE.MathUtils.clamp(bz * 0.72 + (Math.random() - 0.5) * 28, -maxSafeR, maxSafeR)
+          )
+        : arenaStart && isSwarmRing && !isTeammate
+        ? new THREE.Vector3(
+            THREE.MathUtils.clamp((Math.random() - 0.5) * 32, -maxSafeR, maxSafeR),
+            0,
+            THREE.MathUtils.clamp((Math.random() - 0.5) * 32, -maxSafeR, maxSafeR)
+          )
+        : arenaStart
+        ? new THREE.Vector3(
+            isTeammate ? -2 + Math.random() * 28 : 2 - Math.random() * 28,
+            0,
+            ((teamSlot % 7) - 3) * 14 + (Math.random() - 0.5) * 12
+          )
+        : new THREE.Vector3(
+            THREE.MathUtils.clamp(bx + (Math.random() - 0.5) * 45, -ISLAND_RADIUS + 18, ISLAND_RADIUS - 18),
+            0,
+            THREE.MathUtils.clamp(bz + (Math.random() - 0.5) * 45, -ISLAND_RADIUS + 18, ISLAND_RADIUS - 18)
+          );
+
+      const bot: BotActor = {
         id,
         name,
         teamId,
         rig,
-        hp: isTeammate ? 200 : 165,
-        maxHp: isTeammate ? 200 : 165,
+        instanceIdx,
+        hp: isTeammate ? 200 : activeEnemyCount >= 100 ? 145 : 165,
+        maxHp: isTeammate ? 200 : activeEnemyCount >= 100 ? 145 : 165,
         vestLevel: vestLv,
         vestDurability: vestLv * 65,
-        helmetLevel: isTeammate || i % 3 === 0 ? 1 : 0,
-        helmetDurability: isTeammate || i % 3 === 0 ? 50 : 0,
+        helmetLevel: helmetLv,
+        helmetDurability: helmetLv * 50,
         weaponId: wId,
+        primaryWeaponId: primaryWId,
+        secondaryWeaponId: secondaryWId,
+        isSniper,
         alive: true,
         parachuting: !arenaStart,
         position: new THREE.Vector3(bx, startY, bz),
         velocityY: arenaStart ? 0 : !isTeammate && (twoTeam || this.teamMode === 'squad') ? -8.5 : -7 - Math.random() * 3,
         yaw: initialYaw,
-        fireCooldown: 0.8 + Math.random() * 1.2,
+        fireCooldown: 0.8 + Math.random() * 1.4,
         lastFiredAt: -10,
-        moveTarget: arenaStart
-          ? new THREE.Vector3(
-              isTeammate ? -2 + Math.random() * 28 : 2 - Math.random() * 28,
-              0,
-              ((teamSlot % 7) - 3) * 14 + (Math.random() - 0.5) * 12
-            )
-          : new THREE.Vector3(
-              THREE.MathUtils.clamp(bx + (Math.random() - 0.5) * 45, -ISLAND_RADIUS + 18, ISLAND_RADIUS - 18),
-              0,
-              THREE.MathUtils.clamp(bz + (Math.random() - 0.5) * 45, -ISLAND_RADIUS + 18, ISLAND_RADIUS - 18)
-            ),
-        repathTimer: arenaStart ? 0.4 + Math.random() * 1.4 : 1 + Math.random() * 2,
+        moveTarget: initialMoveTarget,
+        repathTimer: arenaStart ? 0.5 + Math.random() * 2.2 : 1 + Math.random() * 2,
         strafeDir: Math.random() > 0.5 ? 1 : -1,
         walkCycle: Math.random() * 6,
-        glooCooldown: 0,
+        glooCooldown: Math.random() * 2.0,
         spottedPlayer: false,
         playerMemoryTimer: 0,
         reactionTimer: 0,
@@ -1847,11 +2205,34 @@ export class GameEngine {
         equippedVisualId: wId,
         weaponMesh: wMesh,
         meleeSwingTimer: 0,
-        medkits: isTeammate ? 3 : 1,
+        medkits: isTeammate ? 3 : activeEnemyCount >= 100 ? 2 : 3,
         isHealing: false,
         healTimer: 0,
+        healCooldown: 0,
+        sniperRepositionTimer: 0,
         placedGlooIds: [],
-      });
+        cachedTargetIdx: -1,
+        cachedTargetDist: 999,
+        cachedHasLos: false,
+        cachedSepX: 0,
+        cachedSepZ: 0,
+        isSprinting: false,
+      };
+      this.bots.push(bot);
+      if (instanceIdx >= 0) {
+        this.updateSwarmBotTransform(bot, 0);
+      }
+    }
+
+    if (this.swarmRenderer) {
+      const sr = this.swarmRenderer;
+      if (sr.torso.instanceColor) sr.torso.instanceColor.needsUpdate = true;
+      if (sr.accent.instanceColor) sr.accent.instanceColor.needsUpdate = true;
+      if (sr.leftLeg.instanceColor) sr.leftLeg.instanceColor.needsUpdate = true;
+      if (sr.rightLeg.instanceColor) sr.rightLeg.instanceColor.needsUpdate = true;
+      if (sr.armsWeapon.instanceColor) sr.armsWeapon.instanceColor.needsUpdate = true;
+      if (sr.chute.instanceColor) sr.chute.instanceColor.needsUpdate = true;
+      this.flushSwarmMatrices();
     }
   }
 
@@ -2100,10 +2481,10 @@ export class GameEngine {
     this.muzzleLight.intensity = 6.5;
     this.muzzleLightTimer = 0.045;
 
-    // Collect raycast targets (world + gloo walls + alive enemy bots + alive enemy remote players)
+    // Collect raycast targets (world + gloo walls + non-instanced alive enemy bots + alive enemy remote players)
     const actorHitMeshes: THREE.Object3D[] = [];
     for (const bot of this.bots) {
-      if (bot.alive && bot.teamId !== 0) {
+      if (bot.alive && bot.teamId !== 0 && bot.rig) {
         actorHitMeshes.push(bot.rig.headHitMesh, bot.rig.bodyHitMesh);
       }
     }
@@ -2124,13 +2505,28 @@ export class GameEngine {
       const envHits = this.raycaster.intersectObjects([...this.world.raycastMeshes, ...glooMeshes], true);
       const envDist = envHits.length > 0 ? envHits[0].distance : spec.range;
 
-      const actorHits = this.raycaster.intersectObjects(actorHitMeshes, false);
+      const actorHits = actorHitMeshes.length > 0 ? this.raycaster.intersectObjects(actorHitMeshes, false) : [];
+      const meshHitDist = actorHits.length > 0 && actorHits[0].distance < envDist ? actorHits[0].distance : Infinity;
+      const swarmHit = this.swarmRenderer ? this.raycastSwarmEnemies(this.raycaster.ray, Math.min(envDist, meshHitDist)) : null;
+
       let hitPoint = _v2.copy(this.raycaster.ray.origin).addScaledVector(this.raycaster.ray.direction, envDist);
       let remoteHitUid: string | null = null;
       let remoteHitDmg = 0;
       let remoteHeadshot = false;
 
-      if (actorHits.length > 0 && actorHits[0].distance < envDist) {
+      if (swarmHit) {
+        hitPoint.copy(this.raycaster.ray.origin).addScaledVector(this.raycaster.ray.direction, swarmHit.dist);
+        this.applyDamageToBot(
+          swarmHit.bot,
+          scaledDamage,
+          swarmHit.hitbox === 'head',
+          headMult,
+          spec.name,
+          hitPoint,
+          false,
+          slot.id === 'barrett'
+        );
+      } else if (actorHits.length > 0 && actorHits[0].distance < envDist) {
         const hit = actorHits[0];
         hitPoint = hit.point;
         const { entityId, remoteUid, hitbox } = hit.object.userData as {
@@ -2169,7 +2565,7 @@ export class GameEngine {
         this.damageGlooWall(gId, scaledDamage);
       }
 
-      this.spawnTracer(_v1, hitPoint, slot.id === 'awm' || slot.id === 'barrett' || slot.id === 'svd' ? 0x38bdf8 : 0xfbbf24);
+      this.spawnTracer(_v1, hitPoint, slot.id === 'awm' || slot.id === 'barrett' || slot.id === 'svd' ? 0x38bdf8 : 0xfbbf24, true);
       if (this.isOnlineMatch && (p === 0 || remoteHitUid)) {
         this.onlineCallbacks?.onFire({
           weaponId: slot.id,
@@ -2249,14 +2645,14 @@ export class GameEngine {
       const absorbed = dmg * reduction;
       dmg -= absorbed;
       bot.helmetDurability = Math.max(0, bot.helmetDurability - absorbed);
-      if (bot.helmetDurability === 0) bot.rig.helmetMesh.visible = false;
+      if (bot.helmetDurability === 0 && bot.rig) bot.rig.helmetMesh.visible = false;
       armorHit = true;
     } else if (!isHeadshot && bot.vestLevel > 0 && bot.vestDurability > 0) {
       const reduction = bot.vestLevel === 3 ? 0.42 : bot.vestLevel === 2 ? 0.3 : 0.18;
       const absorbed = dmg * reduction;
       dmg -= absorbed;
       bot.vestDurability = Math.max(0, bot.vestDurability - absorbed);
-      if (bot.vestDurability === 0) bot.rig.vestMesh.visible = false;
+      if (bot.vestDurability === 0 && bot.rig) bot.rig.vestMesh.visible = false;
       armorHit = true;
     }
 
@@ -2307,13 +2703,18 @@ export class GameEngine {
   private killBot(bot: BotActor, killerName: string, weaponName: string, isHeadshot: boolean, byPlayer: boolean) {
     if (!bot.alive) return;
     bot.alive = false;
-    bot.rig.root.visible = false;
+    if (bot.rig) {
+      bot.rig.root.visible = false;
+    } else if (bot.instanceIdx >= 0) {
+      this.hideSwarmInstance(bot.instanceIdx);
+    }
 
-    // Prune excess ground loot in large swarm modes (1v500) to keep 60 FPS
-    if (this.lootDrops.length > 55) {
+    const largeScale = this.bots.length > 40;
+    // Prune excess ground loot in large swarm modes (1v500 / 500v500) to keep 60 FPS
+    if (this.lootDrops.length > 50) {
       let pruned = 0;
       this.lootDrops = this.lootDrops.filter((drop) => {
-        if (drop.collected || pruned < 8) {
+        if (drop.collected || pruned < 10) {
           this.scene.remove(drop.mesh);
           pruned += 1;
           return false;
@@ -2322,12 +2723,17 @@ export class GameEngine {
       });
     }
 
-    // Drop bot's loot on the ground
-    const ly = groundHeightAt(bot.position.x, bot.position.z, this.mapId);
-    this.createLootDrop('weapon', new THREE.Vector3(bot.position.x, ly, bot.position.z), bot.weaponId);
-    this.createLootDrop('medkit', new THREE.Vector3(bot.position.x + 0.8, ly, bot.position.z + 0.4));
-    if (Math.random() < 0.45) {
-      this.createLootDrop('grenade', new THREE.Vector3(bot.position.x - 0.7, ly, bot.position.z + 0.5));
+    // Drop bot's loot on the ground (skip distant bot-vs-bot drops in massive 500v500 battles)
+    const distToPlayerSq = bot.position.distanceToSquared(this.playerPos);
+    if (!largeScale || byPlayer || distToPlayerSq < 38 * 38) {
+      const ly = groundHeightAt(bot.position.x, bot.position.z, this.mapId);
+      this.createLootDrop('weapon', new THREE.Vector3(bot.position.x, ly, bot.position.z), bot.weaponId);
+      if (!largeScale || byPlayer || Math.random() < 0.35) {
+        this.createLootDrop('medkit', new THREE.Vector3(bot.position.x + 0.8, ly, bot.position.z + 0.4));
+      }
+      if (Math.random() < (largeScale ? 0.2 : 0.45)) {
+        this.createLootDrop('grenade', new THREE.Vector3(bot.position.x - 0.7, ly, bot.position.z + 0.5));
+      }
     }
 
     if (byPlayer) {
@@ -2354,8 +2760,8 @@ export class GameEngine {
         this.ep = Math.min(this.maxEp, this.ep + 25);
         this.hp = Math.min(this.maxHp, this.hp + 20);
       }
-      // Swarm survival sustain in 1v500: restore HP/EP & reserve ammo on kill
-      if (this.activeTeamBSize >= 100) {
+      // Swarm survival sustain in 1v500 / 500v500: restore HP/EP & reserve ammo on kill
+      if (this.activeTeamASize >= 100 || this.activeTeamBSize >= 100) {
         this.hp = Math.min(this.maxHp, this.hp + 22);
         this.ep = Math.min(this.maxEp, this.ep + 20);
         const activeSlotObj = this.slots[this.activeSlot];
@@ -2409,9 +2815,12 @@ export class GameEngine {
       deadBot.alive = true;
       deadBot.hp = 135;
       deadBot.maxHp = 135;
+      deadBot.weaponId = deadBot.primaryWeaponId;
       deadBot.isHealing = false;
       deadBot.healTimer = 0;
-      deadBot.medkits = 1;
+      deadBot.healCooldown = 0;
+      deadBot.sniperRepositionTimer = 0;
+      deadBot.medkits = 2;
       deadBot.spottedPlayer = false;
       deadBot.playerMemoryTimer = 0;
       deadBot.hadLosLastFrame = false;
@@ -2425,11 +2834,17 @@ export class GameEngine {
       );
       deadBot.repathTimer = 1.5 + Math.random() * 2;
       deadBot.name = `${BOT_NAMES[this.enemyReserveSpawnIdx % BOT_NAMES.length]} #${this.enemyReserveSpawnIdx + 1}`;
-      deadBot.rig.parachuteGroup.visible = true;
-      deadBot.rig.root.visible = true;
-      deadBot.rig.root.position.copy(deadBot.position);
+      if (deadBot.rig) {
+        deadBot.rig.parachuteGroup.visible = true;
+        deadBot.rig.root.visible = true;
+        deadBot.rig.root.position.copy(deadBot.position);
+      }
       deadBot.yaw = Math.atan2(this.playerPos.x - sx, this.playerPos.z - sz);
-      deadBot.rig.root.rotation.y = deadBot.yaw;
+      if (deadBot.rig) {
+        deadBot.rig.root.rotation.y = deadBot.yaw;
+      } else if (deadBot.instanceIdx >= 0) {
+        this.updateSwarmBotTransform(deadBot, 0);
+      }
     }
   }
 
@@ -2465,7 +2880,10 @@ export class GameEngine {
     saveRankPoints(this.rankPoints);
   }
 
-  private spawnHeadshotEffect(pos: THREE.Vector3) {
+  private spawnHeadshotEffect(pos: THREE.Vector3, isPlayerEffect = true) {
+    if (!isPlayerEffect && this.bots.length > 40) {
+      if (this.headshotBursts.length >= 10 || pos.distanceToSquared(this.playerPos) > 45 * 45) return;
+    }
     const group = new THREE.Group();
     group.position.copy(pos);
 
@@ -2513,7 +2931,12 @@ export class GameEngine {
     }
   }
 
-  private spawnTracer(from: THREE.Vector3, to: THREE.Vector3, colorHex: number) {
+  private spawnTracer(from: THREE.Vector3, to: THREE.Vector3, colorHex: number, isPlayerShot = false) {
+    if (!isPlayerShot && this.bots.length > 40) {
+      if (this.tracers.length >= 65 || from.distanceToSquared(this.playerPos) > 75 * 75) {
+        return;
+      }
+    }
     const geo = new THREE.BufferGeometry().setFromPoints([from.clone(), to.clone()]);
     const mat = new THREE.LineBasicMaterial({ color: colorHex, transparent: true, opacity: 0.9 });
     const line = new THREE.Line(geo, mat);
@@ -3067,11 +3490,7 @@ export class GameEngine {
 
       // Line-of-sight verification
       _rayOrigin.set(originX, originY, originZ);
-      _rayDir.set(ndx, ndy, ndz);
-      this.raycaster.set(_rayOrigin, _rayDir);
-      this.raycaster.far = dist;
-      const wallHits = this.raycaster.intersectObjects([...this.world.raycastMeshes, ...glooMeshes], true);
-      if (wallHits.length > 0 && wallHits[0].distance < dist - 0.65) return;
+      if (!this.hasFastLineOfSight(originX, originY, originZ, tx, ty, tz)) return;
 
       const score = dot * 10 - dist * 0.008;
       if (score > bestScore) {
@@ -3106,6 +3525,83 @@ export class GameEngine {
 
     this.playerYaw += yawDiff * alpha;
     this.cameraPitch = THREE.MathUtils.clamp(this.cameraPitch + pitchDiff * alpha, -0.65, 0.78);
+  }
+
+  private raycastSwarmEnemies(
+    ray: THREE.Ray,
+    maxDist: number
+  ): { bot: BotActor; dist: number; hitbox: 'head' | 'body' } | null {
+    const ox = ray.origin.x;
+    const oy = ray.origin.y;
+    const oz = ray.origin.z;
+    const dx = ray.direction.x;
+    const dy = ray.direction.y;
+    const dz = ray.direction.z;
+    let bestDist = maxDist;
+    let bestBot: BotActor | null = null;
+    let bestHitbox: 'head' | 'body' = 'body';
+
+    for (const bot of this.bots) {
+      if (!bot.alive || bot.teamId === 0 || bot.instanceIdx < 0) continue;
+      const bx = bot.position.x;
+      const by = bot.position.y;
+      const bz = bot.position.z;
+
+      // Fast sphere reject centered around mid-torso (by + 0.95)
+      const tx = bx - ox;
+      const ty = by + 0.95 - oy;
+      const tz = bz - oz;
+      const proj = tx * dx + ty * dy + tz * dz;
+      if (proj < -0.5 || proj > bestDist + 1.0) continue;
+      const perpSq = tx * tx + ty * ty + tz * tz - proj * proj;
+      if (perpSq > 1.05) continue;
+
+      // 1. Head sphere (radius 0.25 at y + 1.69)
+      const hox = ox - bx;
+      const hoy = oy - (by + 1.69);
+      const hoz = oz - bz;
+      const hb = hox * dx + hoy * dy + hoz * dz;
+      const hc = hox * hox + hoy * hoy + hoz * hoz - 0.0625;
+      const hDisc = hb * hb - hc;
+      if (hDisc >= 0) {
+        const tHead = -hb - Math.sqrt(hDisc);
+        if (tHead > 0 && tHead < bestDist) {
+          bestDist = tHead;
+          bestBot = bot;
+          bestHitbox = 'head';
+        }
+      }
+
+      // 2. Upper torso sphere (radius 0.36 at y + 1.18)
+      const uoy = oy - (by + 1.18);
+      const ub = hox * dx + uoy * dy + hoz * dz;
+      const uc = hox * hox + uoy * uoy + hoz * hoz - 0.1296;
+      const uDisc = ub * ub - uc;
+      if (uDisc >= 0) {
+        const tUpper = -ub - Math.sqrt(uDisc);
+        if (tUpper > 0 && tUpper < bestDist) {
+          bestDist = tUpper;
+          bestBot = bot;
+          bestHitbox = 'body';
+        }
+      }
+
+      // 3. Lower torso / legs sphere (radius 0.35 at y + 0.62)
+      const loy = oy - (by + 0.62);
+      const lb = hox * dx + loy * dy + hoz * dz;
+      const lc = hox * hox + loy * loy + hoz * hoz - 0.1225;
+      const lDisc = lb * lb - lc;
+      if (lDisc >= 0) {
+        const tLower = -lb - Math.sqrt(lDisc);
+        if (tLower > 0 && tLower < bestDist) {
+          bestDist = tLower;
+          bestBot = bot;
+          bestHitbox = 'body';
+        }
+      }
+    }
+
+    return bestBot ? { bot: bestBot, dist: bestDist, hitbox: bestHitbox } : null;
   }
 
   private tryAutoFireOnTarget() {
@@ -3161,7 +3657,7 @@ export class GameEngine {
 
     const actorHitMeshes: THREE.Object3D[] = [];
     for (const bot of this.bots) {
-      if (bot.alive && bot.teamId !== 0) {
+      if (bot.alive && bot.teamId !== 0 && bot.rig) {
         actorHitMeshes.push(bot.rig.headHitMesh, bot.rig.bodyHitMesh);
       }
     }
@@ -3170,22 +3666,27 @@ export class GameEngine {
         actorHitMeshes.push(rp.rig.headHitMesh, rp.rig.bodyHitMesh);
       }
     }
-    if (actorHitMeshes.length === 0) return;
+    if (actorHitMeshes.length === 0 && !this.swarmRenderer) return;
 
     this.camera.updateMatrixWorld();
     _ndc.set(0, 0);
     this.raycaster.setFromCamera(_ndc, this.camera);
     this.raycaster.far = spec.range;
 
-    const actorHits = this.raycaster.intersectObjects(actorHitMeshes, false);
-    if (actorHits.length === 0) return;
-
     const glooMeshes = this.world.glooColliders.map((g) => g.mesh);
     const envHits = this.raycaster.intersectObjects([...this.world.raycastMeshes, ...glooMeshes], true);
     const envDist = envHits.length > 0 ? envHits[0].distance : spec.range;
 
-    if (actorHits[0].distance < envDist) {
+    if (this.swarmRenderer && this.raycastSwarmEnemies(this.raycaster.ray, envDist)) {
       this.tryPlayerShoot();
+      return;
+    }
+
+    if (actorHitMeshes.length > 0) {
+      const actorHits = this.raycaster.intersectObjects(actorHitMeshes, false);
+      if (actorHits.length > 0 && actorHits[0].distance < envDist) {
+        this.tryPlayerShoot();
+      }
     }
   }
 
@@ -3880,7 +4381,7 @@ export class GameEngine {
   private updateZone(dt: number) {
     if (this.zonePhase >= ZONE_PHASES.length) return;
     const cfg = ZONE_PHASES[this.zonePhase];
-    const zoneStep = this.activeTeamBSize >= 100 ? dt * 0.35 : dt;
+    const zoneStep = this.activeTeamASize >= 100 || this.activeTeamBSize >= 100 ? dt * 0.35 : dt;
     this.zoneTimer -= zoneStep;
 
     if (!this.zoneShrinking && this.zoneTimer <= 0) {
@@ -3946,7 +4447,7 @@ export class GameEngine {
   }
 
   private swapBotWeaponVisual(bot: BotActor, targetWeaponId: WeaponId) {
-    if (bot.equippedVisualId === targetWeaponId) return;
+    if (!bot.rig || !bot.weaponMesh || bot.equippedVisualId === targetWeaponId) return;
     bot.rig.weaponMount.remove(bot.weaponMesh);
     bot.weaponMesh = createWeaponModel(targetWeaponId);
     bot.rig.weaponMount.add(bot.weaponMesh);
@@ -3955,6 +4456,7 @@ export class GameEngine {
 
   private placeBotGlooWall(bot: BotActor, faceYaw: number) {
     if (bot.glooCooldown > 0) return;
+    if (this.bots.length > 40 && this.world.glooColliders.length >= 20) return;
     const gx = bot.position.x + Math.sin(faceYaw) * 2.2;
     const gz = bot.position.z + Math.cos(faceYaw) * 2.2;
     const gy = groundHeightAt(gx, gz, this.mapId);
@@ -3999,19 +4501,124 @@ export class GameEngine {
     bot.placedGlooIds = bot.placedGlooIds.filter((g) => g.id !== glooId);
   }
 
+  private segmentHitsBox2D(
+    x1: number,
+    z1: number,
+    x2: number,
+    z2: number,
+    minX: number,
+    maxX: number,
+    minZ: number,
+    maxZ: number
+  ): boolean {
+    const dx = x2 - x1;
+    const dz = z2 - z1;
+    let t0 = 0;
+    let t1 = 1;
+
+    if (Math.abs(dx) < 1e-6) {
+      if (x1 < minX || x1 > maxX) return false;
+    } else {
+      const inv = 1 / dx;
+      let a = (minX - x1) * inv;
+      let b = (maxX - x1) * inv;
+      if (a > b) {
+        const tmp = a;
+        a = b;
+        b = tmp;
+      }
+      t0 = Math.max(t0, a);
+      t1 = Math.min(t1, b);
+      if (t0 > t1) return false;
+    }
+
+    if (Math.abs(dz) < 1e-6) {
+      if (z1 < minZ || z1 > maxZ) return false;
+    } else {
+      const inv = 1 / dz;
+      let a = (minZ - z1) * inv;
+      let b = (maxZ - z1) * inv;
+      if (a > b) {
+        const tmp = a;
+        a = b;
+        b = tmp;
+      }
+      t0 = Math.max(t0, a);
+      t1 = Math.min(t1, b);
+      if (t0 > t1) return false;
+    }
+    return t0 <= t1;
+  }
+
+  private hasFastLineOfSight(
+    x1: number,
+    y1: number,
+    z1: number,
+    x2: number,
+    y2: number,
+    z2: number
+  ): boolean {
+    const eyeMinY = Math.min(y1, y2) + 1.05;
+    for (const box of this.world.colliders) {
+      if (box.maxY <= eyeMinY) continue;
+      if (this.segmentHitsBox2D(x1, z1, x2, z2, box.minX, box.maxX, box.minZ, box.maxZ)) {
+        return false;
+      }
+    }
+    for (const g of this.world.glooColliders) {
+      if (g.maxY <= eyeMinY) continue;
+      const cos = Math.cos(g.yaw);
+      const sin = Math.sin(g.yaw);
+      const dx1 = x1 - g.x;
+      const dz1 = z1 - g.z;
+      const dx2 = x2 - g.x;
+      const dz2 = z2 - g.z;
+      const lx1 = dx1 * cos - dz1 * sin;
+      const lz1 = dx1 * sin + dz1 * cos;
+      const lx2 = dx2 * cos - dz2 * sin;
+      const lz2 = dx2 * sin + dz2 * cos;
+      if (this.segmentHitsBox2D(lx1, lz1, lx2, lz2, -g.halfW, g.halfW, -g.halfD, g.halfD)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private updateBots(dt: number) {
     const now = this.clock.getElapsedTime();
-    const glooMeshes = this.world.glooColliders.map((g) => g.mesh);
+    const largeScale = this.bots.length > 40;
+    const glooMeshes = largeScale ? [] : this.world.glooColliders.map((g) => g.mesh);
 
-    for (const bot of this.bots) {
+    if (largeScale) {
+      this.swarmFrameTick = (this.swarmFrameTick + 1) & 3;
+      for (let c = 0; c < this.spatialGridCells.length; c++) {
+        this.spatialGridCells[c].length = 0;
+      }
+      this.aliveAllyIndices.length = 0;
+      this.aliveEnemyIndices.length = 0;
+      for (let i = 0; i < this.bots.length; i++) {
+        const b = this.bots[i];
+        if (!b.alive || b.parachuting) continue;
+        if (b.teamId === 0) this.aliveAllyIndices.push(i);
+        else this.aliveEnemyIndices.push(i);
+        const gx = Math.max(0, Math.min(SWARM_GRID_DIM - 1, Math.floor((b.position.x + SWARM_GRID_HALF) / SWARM_CELL_SIZE)));
+        const gz = Math.max(0, Math.min(SWARM_GRID_DIM - 1, Math.floor((b.position.z + SWARM_GRID_HALF) / SWARM_CELL_SIZE)));
+        this.spatialGridCells[gz * SWARM_GRID_DIM + gx].push(i);
+      }
+    }
+
+    for (let botIdx = 0; botIdx < this.bots.length; botIdx++) {
+      const bot = this.bots[botIdx];
       if (!bot.alive) continue;
 
       const isTeammate = bot.teamId === 0;
+      const runHeavyScan = !largeScale || (botIdx & 3) === this.swarmFrameTick;
 
       if (bot.parachuting) {
         if (isTeammate && this.phase === 'plane') {
           bot.position.copy(this.planePos);
-          bot.rig.root.visible = false;
+          if (bot.rig) bot.rig.root.visible = false;
+          else if (bot.instanceIdx >= 0) this.hideSwarmInstance(bot.instanceIdx);
           continue;
         }
         const dx = bot.moveTarget.x - bot.position.x;
@@ -4028,16 +4635,22 @@ export class GameEngine {
         if (bot.position.y <= floorY) {
           bot.position.y = floorY;
           bot.parachuting = false;
-          bot.rig.parachuteGroup.visible = false;
+          if (bot.rig) bot.rig.parachuteGroup.visible = false;
         }
-        bot.rig.root.visible = true;
-        bot.rig.root.position.copy(bot.position);
-        bot.rig.root.rotation.y = bot.yaw;
+        if (bot.rig) {
+          bot.rig.root.visible = true;
+          bot.rig.root.position.copy(bot.position);
+          bot.rig.root.rotation.y = bot.yaw;
+        } else if (bot.instanceIdx >= 0) {
+          this.updateSwarmBotTransform(bot, 0);
+        }
         continue;
       }
 
       if (bot.fireCooldown > 0) bot.fireCooldown -= dt;
       if (bot.glooCooldown > 0) bot.glooCooldown -= dt;
+      if (bot.healCooldown > 0) bot.healCooldown -= dt;
+      if (bot.sniperRepositionTimer > 0) bot.sniperRepositionTimer -= dt;
 
       // Auto-clear expired bot gloo walls
       for (let gi = bot.placedGlooIds.length - 1; gi >= 0; gi--) {
@@ -4048,148 +4661,286 @@ export class GameEngine {
       }
 
       // Melee arm swing animation
-      if (bot.meleeSwingTimer > 0) {
+      if (bot.rig) {
+        if (bot.meleeSwingTimer > 0) {
+          bot.meleeSwingTimer = Math.max(0, bot.meleeSwingTimer - dt);
+          const swingP = Math.sin((bot.meleeSwingTimer / 0.25) * Math.PI);
+          bot.rig.rightArm.rotation.x = -swingP * 1.15;
+          bot.rig.rightArm.rotation.y = swingP * 0.85;
+        } else {
+          bot.rig.rightArm.rotation.x = THREE.MathUtils.damp(bot.rig.rightArm.rotation.x, 0, 14, dt);
+          bot.rig.rightArm.rotation.y = THREE.MathUtils.damp(bot.rig.rightArm.rotation.y, 0, 14, dt);
+        }
+      } else if (bot.meleeSwingTimer > 0) {
         bot.meleeSwingTimer = Math.max(0, bot.meleeSwingTimer - dt);
-        const swingP = Math.sin((bot.meleeSwingTimer / 0.25) * Math.PI);
-        bot.rig.rightArm.rotation.x = -swingP * 1.15;
-        bot.rig.rightArm.rotation.y = swingP * 0.85;
-      } else {
-        bot.rig.rightArm.rotation.x = THREE.MathUtils.damp(bot.rig.rightArm.rotation.x, 0, 14, dt);
-        bot.rig.rightArm.rotation.y = THREE.MathUtils.damp(bot.rig.rightArm.rotation.y, 0, 14, dt);
       }
 
       if (bot.reactionTimer > 0) bot.reactionTimer = Math.max(0, bot.reactionTimer - dt);
 
+      const visionRange = bot.isSniper ? BOT_SNIPER_VISION_RANGE : BOT_VISION_RANGE;
+      const gunshotHearRange = bot.isSniper ? 42 : BOT_GUNSHOT_HEAR_RANGE;
+
       // Normal human-like observation (forward FOV cone + real LOS + gunshot hearing + close proximity)
       if (this.phase === 'combat' && !isTeammate) {
-        const dpToPlayer = bot.position.distanceTo(this.playerPos);
-        const closeRange = this.selectedCharId === 'assassin' ? BOT_CLOSE_AWARENESS_RANGE * 0.72 : BOT_CLOSE_AWARENESS_RANGE;
-        const heardGunshot = dpToPlayer <= BOT_GUNSHOT_HEAR_RANGE && (now - this.lastPlayerGunshotAt) < 1.2;
+        if (runHeavyScan) {
+          const dpToPlayer = bot.position.distanceTo(this.playerPos);
+          const closeRange = this.selectedCharId === 'assassin' ? BOT_CLOSE_AWARENESS_RANGE * 0.72 : BOT_CLOSE_AWARENESS_RANGE;
+          const heardGunshot = dpToPlayer <= gunshotHearRange && (now - this.lastPlayerGunshotAt) < 1.35;
 
-        let inFrontFov = false;
-        if (dpToPlayer > 0.01) {
-          const toPx = (this.playerPos.x - bot.position.x) / dpToPlayer;
-          const toPz = (this.playerPos.z - bot.position.z) / dpToPlayer;
-          inFrontFov = Math.sin(bot.yaw) * toPx + Math.cos(bot.yaw) * toPz >= BOT_VISION_COS_HALF_FOV;
-        } else {
-          inFrontFov = true;
-        }
-
-        let playerLos = false;
-        if (dpToPlayer <= BOT_VISION_RANGE && (inFrontFov || dpToPlayer <= closeRange || heardGunshot || bot.spottedPlayer)) {
-          _rayOrigin.set(bot.position.x, bot.position.y + 1.45, bot.position.z);
-          _v3.set(this.playerPos.x, this.playerPos.y + 1.25, this.playerPos.z);
-          _rayDir.subVectors(_v3, _rayOrigin).normalize();
-          this.raycaster.set(_rayOrigin, _rayDir);
-          this.raycaster.far = dpToPlayer;
-          const sightHits = this.raycaster.intersectObjects([...this.world.raycastMeshes, ...glooMeshes], true);
-          playerLos = sightHits.length === 0;
-        }
-
-        const newlySpotted =
-          (playerLos && ((dpToPlayer <= BOT_VISION_RANGE && inFrontFov) || dpToPlayer <= closeRange)) ||
-          heardGunshot;
-
-        if (newlySpotted || (bot.spottedPlayer && playerLos && dpToPlayer <= BOT_VISION_RANGE)) {
-          if (!bot.spottedPlayer) {
-            bot.spottedPlayer = true;
-            bot.reactionTimer = 0.36 + Math.random() * 0.24;
+          let inFrontFov = false;
+          if (dpToPlayer > 0.01) {
+            const toPx = (this.playerPos.x - bot.position.x) / dpToPlayer;
+            const toPz = (this.playerPos.z - bot.position.z) / dpToPlayer;
+            inFrontFov = Math.sin(bot.yaw) * toPx + Math.cos(bot.yaw) * toPz >= BOT_VISION_COS_HALF_FOV;
+          } else {
+            inFrontFov = true;
           }
-          bot.playerMemoryTimer = BOT_MEMORY_SECONDS;
-        } else if (bot.playerMemoryTimer > 0) {
+
+          let playerLos = false;
+          if (dpToPlayer <= visionRange && (inFrontFov || dpToPlayer <= closeRange || heardGunshot || bot.spottedPlayer)) {
+            if (largeScale) {
+              playerLos = this.hasFastLineOfSight(
+                bot.position.x,
+                bot.position.y,
+                bot.position.z,
+                this.playerPos.x,
+                this.playerPos.y,
+                this.playerPos.z
+              );
+            } else {
+              _rayOrigin.set(bot.position.x, bot.position.y + 1.45, bot.position.z);
+              _v3.set(this.playerPos.x, this.playerPos.y + 1.25, this.playerPos.z);
+              _rayDir.subVectors(_v3, _rayOrigin).normalize();
+              this.raycaster.set(_rayOrigin, _rayDir);
+              this.raycaster.far = dpToPlayer;
+              const sightHits = this.raycaster.intersectObjects([...this.world.raycastMeshes, ...glooMeshes], true);
+              playerLos = sightHits.length === 0;
+            }
+          }
+
+          const newlySpotted =
+            (playerLos && ((dpToPlayer <= visionRange && inFrontFov) || dpToPlayer <= closeRange)) ||
+            heardGunshot;
+
+          if (newlySpotted || (bot.spottedPlayer && playerLos && dpToPlayer <= visionRange)) {
+            if (!bot.spottedPlayer) {
+              bot.spottedPlayer = true;
+              bot.reactionTimer = bot.isSniper ? 0.28 + Math.random() * 0.2 : 0.34 + Math.random() * 0.22;
+            }
+            bot.playerMemoryTimer = BOT_MEMORY_SECONDS;
+          } else if (bot.playerMemoryTimer > 0) {
+            bot.playerMemoryTimer = Math.max(0, bot.playerMemoryTimer - (largeScale ? dt * 4 : dt));
+            if (bot.playerMemoryTimer <= 0) {
+              bot.spottedPlayer = false;
+            }
+          }
+        } else if (bot.playerMemoryTimer > 0 && !largeScale) {
           bot.playerMemoryTimer = Math.max(0, bot.playerMemoryTimer - dt);
-          if (bot.playerMemoryTimer <= 0) {
-            bot.spottedPlayer = false;
-          }
+          if (bot.playerMemoryTimer <= 0) bot.spottedPlayer = false;
         }
       }
 
-      // Find nearest hostile target within normal visual perception
+      // Find nearest hostile target within visual perception (Snipers scan up to 84m)
       let targetPos: THREE.Vector3 | null = null;
       let targetIsPlayer = false;
       let targetBot: BotActor | null = null;
-      let bestDist = isTeammate ? 42 : BOT_VISION_RANGE + 2;
+      let bestDist = bot.isSniper ? BOT_SNIPER_VISION_RANGE + 2 : isTeammate ? 42 : BOT_VISION_RANGE + 2;
+      let hasLos = false;
 
-      if (this.phase === 'combat' && !isTeammate && bot.spottedPlayer && bot.playerMemoryTimer > 0) {
-        const dp = bot.position.distanceTo(this.playerPos);
-        if (dp < bestDist) {
-          bestDist = dp;
+      if (runHeavyScan) {
+        if (this.phase === 'combat' && !isTeammate && bot.spottedPlayer && bot.playerMemoryTimer > 0) {
+          const dp = bot.position.distanceTo(this.playerPos);
+          if (dp < bestDist) {
+            bestDist = dp;
+            targetPos = this.playerPos;
+            targetIsPlayer = true;
+          }
+        }
+
+        if (largeScale) {
+          const bgx = Math.max(0, Math.min(SWARM_GRID_DIM - 1, Math.floor((bot.position.x + SWARM_GRID_HALF) / SWARM_CELL_SIZE)));
+          const bgz = Math.max(0, Math.min(SWARM_GRID_DIM - 1, Math.floor((bot.position.z + SWARM_GRID_HALF) / SWARM_CELL_SIZE)));
+          const cellSpan = bot.isSniper ? 3 : 2;
+          const minGx = Math.max(0, bgx - cellSpan);
+          const maxGx = Math.min(SWARM_GRID_DIM - 1, bgx + cellSpan);
+          const minGz = Math.max(0, bgz - cellSpan);
+          const maxGz = Math.min(SWARM_GRID_DIM - 1, bgz + cellSpan);
+
+          let sepX = 0;
+          let sepZ = 0;
+
+          for (let gz = minGz; gz <= maxGz; gz++) {
+            for (let gx = minGx; gx <= maxGx; gx++) {
+              const cell = this.spatialGridCells[gz * SWARM_GRID_DIM + gx];
+              for (let k = 0; k < cell.length; k++) {
+                const otherIdx = cell[k];
+                if (otherIdx === botIdx) continue;
+                const other = this.bots[otherIdx];
+                if (!other.alive || other.parachuting) continue;
+
+                const dxO = bot.position.x - other.position.x;
+                const dzO = bot.position.z - other.position.z;
+                const dSq = dxO * dxO + dzO * dzO;
+
+                // Personal-space separation in close neighborhood (<= 1 cell distance)
+                if (Math.abs(gx - bgx) <= 1 && Math.abs(gz - bgz) <= 1) {
+                  const sameTeam = other.teamId === bot.teamId;
+                  const sepRadius = sameTeam ? 4.4 : 2.8;
+                  if (dSq > 0.0001 && dSq < sepRadius * sepRadius) {
+                    const dO = Math.sqrt(dSq);
+                    const push = (sepRadius - dO) / sepRadius;
+                    sepX += (dxO / dO) * push * (sameTeam ? 1.25 : 0.85);
+                    sepZ += (dzO / dO) * push * (sameTeam ? 1.25 : 0.85);
+                  }
+                }
+
+                if (other.teamId === bot.teamId || dSq >= bestDist * bestDist) continue;
+                const d = Math.sqrt(dSq);
+                if (!isTeammate && d > 13) {
+                  const invD = 1 / Math.max(0.01, d);
+                  const dot = Math.sin(bot.yaw) * (-dxO * invD) + Math.cos(bot.yaw) * (-dzO * invD);
+                  if (dot < BOT_VISION_COS_HALF_FOV) continue;
+                }
+                bestDist = d;
+                targetPos = other.position;
+                targetIsPlayer = false;
+                targetBot = other;
+                bot.cachedTargetIdx = otherIdx;
+              }
+            }
+          }
+          bot.cachedSepX = sepX;
+          bot.cachedSepZ = sepZ;
+          if (targetIsPlayer) bot.cachedTargetIdx = -2;
+          else if (!targetBot) bot.cachedTargetIdx = -1;
+        } else {
+          for (let i = 0; i < this.bots.length; i++) {
+            const other = this.bots[i];
+            if (!other.alive || other.parachuting || other.teamId === bot.teamId) continue;
+            const d = bot.position.distanceTo(other.position);
+            if (d >= bestDist) continue;
+            if (!isTeammate && d > 13) {
+              const toOx = (other.position.x - bot.position.x) / Math.max(0.01, d);
+              const toOz = (other.position.z - bot.position.z) / Math.max(0.01, d);
+              const dot = Math.sin(bot.yaw) * toOx + Math.cos(bot.yaw) * toOz;
+              if (dot < BOT_VISION_COS_HALF_FOV) continue;
+            }
+            bestDist = d;
+            targetPos = other.position;
+            targetIsPlayer = false;
+            targetBot = other;
+            bot.cachedTargetIdx = i;
+          }
+        }
+
+        if (targetPos) {
+          if (largeScale) {
+            hasLos = this.hasFastLineOfSight(
+              bot.position.x,
+              bot.position.y,
+              bot.position.z,
+              targetPos.x,
+              targetPos.y,
+              targetPos.z
+            );
+          } else {
+            _rayOrigin.set(bot.position.x, bot.position.y + 1.45, bot.position.z);
+            _v3.set(targetPos.x, targetPos.y + 1.3, targetPos.z);
+            _rayDir.subVectors(_v3, _rayOrigin).normalize();
+            this.raycaster.set(_rayOrigin, _rayDir);
+            this.raycaster.far = bestDist;
+            const hits = this.raycaster.intersectObjects([...this.world.raycastMeshes, ...glooMeshes], true);
+            hasLos = hits.length === 0;
+          }
+        }
+
+        bot.cachedTargetDist = bestDist;
+        bot.cachedHasLos = hasLos;
+        if (hasLos && !bot.hadLosLastFrame) {
+          bot.reactionTimer = Math.max(bot.reactionTimer, isTeammate ? 0.16 : bot.isSniper ? 0.28 + Math.random() * 0.18 : 0.32 + Math.random() * 0.2);
+        }
+        bot.hadLosLastFrame = hasLos;
+      } else {
+        // Reuse cached perception on staggered frames
+        if (bot.cachedTargetIdx === -2 && this.phase === 'combat' && this.hp > 0 && !isTeammate) {
           targetPos = this.playerPos;
           targetIsPlayer = true;
-        }
-      }
-
-      for (const other of this.bots) {
-        if (!other.alive || other.parachuting || other.teamId === bot.teamId) continue;
-        const d = bot.position.distanceTo(other.position);
-        if (d >= bestDist) continue;
-        if (!isTeammate && d > 13) {
-          const toOx = (other.position.x - bot.position.x) / Math.max(0.01, d);
-          const toOz = (other.position.z - bot.position.z) / Math.max(0.01, d);
-          const dot = Math.sin(bot.yaw) * toOx + Math.cos(bot.yaw) * toOz;
-          if (dot < BOT_VISION_COS_HALF_FOV) continue;
-        }
-        bestDist = d;
-        targetPos = other.position;
-        targetIsPlayer = false;
-        targetBot = other;
-      }
-
-      // Check line of sight to target
-      let hasLos = false;
-      if (targetPos) {
-        _rayOrigin.set(bot.position.x, bot.position.y + 1.45, bot.position.z);
-        _v3.set(targetPos.x, targetPos.y + 1.3, targetPos.z);
-        _rayDir.subVectors(_v3, _rayOrigin).normalize();
-        this.raycaster.set(_rayOrigin, _rayDir);
-        this.raycaster.far = bestDist;
-        const hits = this.raycaster.intersectObjects([...this.world.raycastMeshes, ...glooMeshes], true);
-        hasLos = hits.length === 0;
-      }
-
-      if (hasLos && !bot.hadLosLastFrame) {
-        bot.reactionTimer = Math.max(bot.reactionTimer, isTeammate ? 0.18 : 0.34 + Math.random() * 0.22);
-      }
-      bot.hadLosLastFrame = hasLos;
-
-      // Tactical Healing & Bom Keo cover for both teammates and enemies
-      if (this.phase === 'combat') {
-        const healThreshold = isTeammate ? 0.58 : 0.48;
-        if (!bot.isHealing && bot.medkits > 0 && bot.hp < bot.maxHp * healThreshold) {
-          if (bot.glooCooldown <= 0) {
-            const coverYaw = targetPos
-              ? Math.atan2(targetPos.x - bot.position.x, targetPos.z - bot.position.z)
-              : bot.yaw;
-            this.placeBotGlooWall(bot, coverYaw);
+          bestDist = bot.position.distanceTo(this.playerPos);
+          hasLos = bot.cachedHasLos;
+        } else if (bot.cachedTargetIdx >= 0 && bot.cachedTargetIdx < this.bots.length) {
+          const cached = this.bots[bot.cachedTargetIdx];
+          if (cached.alive && !cached.parachuting) {
+            targetBot = cached;
+            targetPos = cached.position;
+            bestDist = bot.position.distanceTo(cached.position);
+            hasLos = bot.cachedHasLos;
+          } else {
+            bot.cachedTargetIdx = -1;
+            bot.cachedHasLos = false;
           }
-          bot.isHealing = true;
-          bot.healTimer = isTeammate ? 2.1 : 2.5;
-        } else if (!bot.isHealing && bot.hp < bot.maxHp * 0.7 && hasLos && targetPos && bot.glooCooldown <= 0) {
-          const coverYaw = Math.atan2(targetPos.x - bot.position.x, targetPos.z - bot.position.z);
-          this.placeBotGlooWall(bot, coverYaw);
         }
+      }
 
+      // Dynamic Sniper <-> CQC weapon switching based on engagement distance
+      if (bot.isSniper && targetPos) {
+        if (bestDist < 13.5 && bot.weaponId !== bot.secondaryWeaponId) {
+          bot.weaponId = bot.secondaryWeaponId;
+          bot.fireCooldown = Math.min(bot.fireCooldown, 0.22);
+        } else if (bestDist >= 16.0 && bot.weaponId !== bot.primaryWeaponId) {
+          bot.weaponId = bot.primaryWeaponId;
+        }
+      } else if (!targetPos && bot.weaponId !== bot.primaryWeaponId) {
+        bot.weaponId = bot.primaryWeaponId;
+      }
+
+      // Smart Medkit AI & Bom Keo Cover for both teammates and enemies
+      if (this.phase === 'combat') {
         if (bot.isHealing) {
-          bot.healTimer -= dt;
-          bot.rig.bodyGroup.position.y = THREE.MathUtils.damp(bot.rig.bodyGroup.position.y, -0.25, 10, dt);
-          if (bot.healTimer <= 0) {
+          // Abort healing immediately if rushed at point-blank with line of sight
+          if (targetPos && hasLos && bestDist < 7.0) {
             bot.isHealing = false;
-            bot.medkits -= 1;
-            bot.hp = Math.min(bot.maxHp, bot.hp + (isTeammate ? 85 : 65));
-            for (const g of bot.placedGlooIds) {
-              g.timer = Math.min(g.timer, 0.55);
+            bot.healCooldown = 1.1;
+          } else {
+            bot.healTimer -= dt;
+            if (bot.rig) bot.rig.bodyGroup.position.y = THREE.MathUtils.damp(bot.rig.bodyGroup.position.y, -0.25, 10, dt);
+            if (bot.healTimer <= 0) {
+              bot.isHealing = false;
+              bot.medkits = Math.max(0, bot.medkits - 1);
+              bot.healCooldown = 2.8;
+              bot.hp = Math.min(bot.maxHp, bot.hp + (isTeammate ? 90 : 80));
+              for (const g of bot.placedGlooIds) {
+                g.timer = Math.min(g.timer, 0.45);
+              }
             }
           }
         } else {
-          bot.rig.bodyGroup.position.y = THREE.MathUtils.damp(bot.rig.bodyGroup.position.y, 0, 10, dt);
+          if (bot.rig) {
+            bot.rig.bodyGroup.position.y = THREE.MathUtils.damp(bot.rig.bodyGroup.position.y, 0, 10, dt);
+          }
+          const inDanger = Boolean(targetPos && hasLos);
+          const safeHealThreshold = inDanger ? 0.56 : 0.74;
+          const canHealSafely = !inDanger || bot.glooCooldown <= 0 || bestDist >= 8.5;
+
+          if (bot.healCooldown <= 0 && bot.medkits > 0 && bot.hp < bot.maxHp * safeHealThreshold && canHealSafely) {
+            if (inDanger && targetPos && bot.glooCooldown <= 0) {
+              const coverYaw = Math.atan2(targetPos.x - bot.position.x, targetPos.z - bot.position.z);
+              this.placeBotGlooWall(bot, coverYaw);
+            }
+            bot.isHealing = true;
+            bot.healTimer = isTeammate ? 1.85 : 2.05;
+          } else if (bot.hp < bot.maxHp * 0.72 && inDanger && targetPos && bot.glooCooldown <= 0) {
+            const coverYaw = Math.atan2(targetPos.x - bot.position.x, targetPos.z - bot.position.z);
+            this.placeBotGlooWall(bot, coverYaw);
+          }
         }
       }
 
-      // Movement AI: prioritize Safe Zone -> Healing cover -> Karambit CQC -> Ranged Firefight -> Autonomous Tactical Roaming
+      // Movement AI: Safe Zone -> Tactical Medkit Cover/Retreat -> Karambit CQC -> Sniper/Rifle Firefight -> Roaming & Medkit Looting
       const distFromZone = Math.hypot(bot.position.x - this.zoneCenter.x, bot.position.z - this.zoneCenter.y);
       let moveVecX = 0;
       let moveVecZ = 0;
-      let botSpeed = isTeammate ? 5.6 : 4.9;
+      let botSpeed = isTeammate ? 5.6 : 5.0;
+      const usingSniper = this.isSniperWeapon(bot.weaponId);
 
       if (distFromZone > this.zoneRadius * 0.85) {
         this.swapBotWeaponVisual(bot, bot.weaponId);
@@ -4198,8 +4949,16 @@ export class GameEngine {
         moveVecX = Math.sin(ang);
         moveVecZ = Math.cos(ang);
       } else if (bot.isHealing) {
-        // Hold behind Bom Keo cover while healing
-        botSpeed = 0;
+        // Hold behind Bom Keo cover if deployed, or retreat away from threat while healing
+        if (bot.placedGlooIds.length > 0 || !targetPos) {
+          botSpeed = 0;
+        } else {
+          const awayYaw = Math.atan2(bot.position.x - targetPos.x, bot.position.z - targetPos.z);
+          moveVecX = Math.sin(awayYaw) * 0.85 + Math.cos(awayYaw) * 0.4 * bot.strafeDir;
+          moveVecZ = Math.cos(awayYaw) * 0.85 - Math.sin(awayYaw) * 0.4 * bot.strafeDir;
+          bot.yaw = awayYaw + Math.PI;
+          botSpeed = 2.85;
+        }
       } else if (isTeammate && targetBot && bestDist <= 8.0) {
         // Smart Karambit CQC rush & backstab headshot!
         this.swapBotWeaponVisual(bot, 'karambit');
@@ -4215,7 +4974,8 @@ export class GameEngine {
           bot.fireCooldown = 0.45;
           bot.meleeSwingTimer = 0.25;
           bot.lastFiredAt = now;
-          if (bot.position.distanceTo(this.playerPos) < 35) {
+          if (bot.position.distanceToSquared(this.playerPos) < 32 * 32 && now - this.lastBotGunshotSoundAt >= 0.08) {
+            this.lastBotGunshotSoundAt = now;
             soundEngine.playMeleeSlash();
           }
 
@@ -4228,7 +4988,7 @@ export class GameEngine {
 
           if (isBackstab) {
             _v2.set(targetBot.position.x, targetBot.position.y + 1.65, targetBot.position.z);
-            this.spawnHeadshotEffect(_v2);
+            this.spawnHeadshotEffect(_v2, false);
           }
 
           targetBot.hp -= meleeDmg;
@@ -4238,13 +4998,40 @@ export class GameEngine {
         }
       } else if (targetPos && hasLos) {
         this.swapBotWeaponVisual(bot, bot.weaponId);
-        // Smooth turn toward target (no instant aimbot snap) & tactical strafe
+        // Smooth turn toward target (snipers track faster)
         const desiredYaw = Math.atan2(targetPos.x - bot.position.x, targetPos.z - bot.position.z);
         const yawDiff = Math.atan2(Math.sin(desiredYaw - bot.yaw), Math.cos(desiredYaw - bot.yaw));
-        const maxTurn = (isTeammate ? BOT_TURN_SPEED * 1.4 : BOT_TURN_SPEED) * dt;
+        const turnRate = usingSniper ? BOT_TURN_SPEED * 1.32 : isTeammate ? BOT_TURN_SPEED * 1.4 : BOT_TURN_SPEED * 1.08;
+        const maxTurn = turnRate * dt;
         bot.yaw += THREE.MathUtils.clamp(yawDiff, -maxTurn, maxTurn);
 
-        if (bestDist > 20) {
+        if (usingSniper) {
+          if (bestDist < 24) {
+            // Backpedal & kite to preserve sniper range
+            moveVecX = -Math.sin(desiredYaw) * 0.78 + Math.cos(desiredYaw) * 0.55 * bot.strafeDir;
+            moveVecZ = -Math.cos(desiredYaw) * 0.78 - Math.sin(desiredYaw) * 0.55 * bot.strafeDir;
+            botSpeed = 4.6;
+          } else if (bot.sniperRepositionTimer > 0) {
+            // Shoot-and-reposition quick sidestep
+            moveVecX = Math.cos(desiredYaw) * bot.strafeDir;
+            moveVecZ = -Math.sin(desiredYaw) * bot.strafeDir;
+            botSpeed = 5.3;
+          } else if (bot.fireCooldown <= 0.35) {
+            // Steady scope crouch & minimal movement right before firing
+            moveVecX = Math.cos(desiredYaw) * 0.2 * bot.strafeDir;
+            moveVecZ = -Math.sin(desiredYaw) * 0.2 * bot.strafeDir;
+            botSpeed = 1.4;
+            if (bot.rig) bot.rig.bodyGroup.position.y = THREE.MathUtils.damp(bot.rig.bodyGroup.position.y, -0.16, 10, dt);
+          } else if (bestDist > 66) {
+            moveVecX = Math.sin(desiredYaw) * 0.8 + Math.cos(desiredYaw) * 0.3 * bot.strafeDir;
+            moveVecZ = Math.cos(desiredYaw) * 0.8 - Math.sin(desiredYaw) * 0.3 * bot.strafeDir;
+            botSpeed = 4.8;
+          } else {
+            moveVecX = Math.cos(desiredYaw) * bot.strafeDir;
+            moveVecZ = -Math.sin(desiredYaw) * bot.strafeDir;
+            botSpeed = 2.6;
+          }
+        } else if (bestDist > 20) {
           moveVecX = Math.sin(desiredYaw) * 0.7 + Math.cos(desiredYaw) * 0.5 * bot.strafeDir;
           moveVecZ = Math.cos(desiredYaw) * 0.7 - Math.sin(desiredYaw) * 0.5 * bot.strafeDir;
         } else {
@@ -4254,44 +5041,154 @@ export class GameEngine {
 
         // Only fire when finished turning toward target and reaction time elapsed
         const facingTargetDot = Math.cos(yawDiff);
-        if (bot.fireCooldown <= 0 && bot.reactionTimer <= 0 && facingTargetDot > 0.88) {
+        const fireAlignDot = usingSniper ? 0.94 : 0.88;
+        if (bot.fireCooldown <= 0 && bot.reactionTimer <= 0 && facingTargetDot > fireAlignDot) {
           const spec = WEAPONS[bot.weaponId];
-          bot.fireCooldown = isTeammate
-            ? (1 / spec.fireRate) * 2.2 + Math.random() * 0.28
-            : (1 / spec.fireRate) * 2.55 + Math.random() * 0.42;
+          if (usingSniper) {
+            bot.fireCooldown =
+              spec.id === 'woodpecker'
+                ? 0.68 + Math.random() * 0.36
+                : spec.id === 'svd'
+                ? 0.95 + Math.random() * 0.42
+                : 1.5 + Math.random() * 0.72;
+            bot.sniperRepositionTimer = 0.82;
+            bot.strafeDir *= -1;
+          } else {
+            bot.fireCooldown = isTeammate
+              ? (1 / spec.fireRate) * 2.1 + Math.random() * 0.26
+              : (1 / spec.fireRate) * 2.35 + Math.random() * 0.36;
+          }
           bot.lastFiredAt = now;
 
-          if (bot.position.distanceTo(this.playerPos) < 65) {
-            soundEngine.playGunshot(bot.weaponId, 0.35);
+          if (
+            bot.position.distanceToSquared(this.playerPos) < (usingSniper ? 78 * 78 : 48 * 48) &&
+            (!largeScale || now - this.lastBotGunshotSoundAt >= 0.065)
+          ) {
+            this.lastBotGunshotSoundAt = now;
+            soundEngine.playGunshot(bot.weaponId, largeScale ? 0.25 : usingSniper ? 0.45 : 0.35);
           }
 
-          bot.rig.muzzlePoint.getWorldPosition(_v1);
-          const accuracySpread = isTeammate ? 0.075 : 0.145 + Math.min(0.06, bestDist * 0.0015);
+          if (bot.rig) {
+            bot.rig.muzzlePoint.getWorldPosition(_v1);
+          } else {
+            _v1.set(
+              bot.position.x + Math.sin(bot.yaw) * 0.65,
+              bot.position.y + 1.26,
+              bot.position.z + Math.cos(bot.yaw) * 0.65
+            );
+          }
+
+          // Intentional headshot vs chest targeting
+          const aimHeadProb = usingSniper ? 0.66 : spec.id === 'desert_eagle' ? 0.56 : spec.category === 'AR' ? 0.38 : 0.26;
+          const aimingHead = Math.random() < aimHeadProb;
+          const targetHeadY = targetIsPlayer
+            ? this.isCrouching
+              ? 1.18
+              : 1.63
+            : targetBot?.isHealing
+            ? 1.28
+            : 1.63;
+          const aimHeight = aimingHead ? targetHeadY : targetIsPlayer && this.isCrouching ? 0.95 : 1.25;
+
+          _rayOrigin.set(bot.position.x, bot.position.y + 1.45, bot.position.z);
+          _v3.set(targetPos.x, targetPos.y + aimHeight, targetPos.z);
+          _rayDir.subVectors(_v3, _rayOrigin).normalize();
+
+          const playerDodging = targetIsPlayer && (this.isSprinting || this.slideTimer > 0 || !this.playerGrounded);
+          let accuracySpread = usingSniper
+            ? isTeammate
+              ? 0.022
+              : largeScale
+              ? 0.056
+              : 0.036
+            : spec.id === 'desert_eagle'
+            ? isTeammate
+              ? 0.045
+              : 0.075
+            : isTeammate
+            ? 0.068
+            : (largeScale ? 0.145 : 0.108) + Math.min(0.05, bestDist * 0.0012);
+          if (playerDodging) accuracySpread += 0.036;
+
           const aimX = _rayDir.x + (Math.random() - 0.5) * accuracySpread;
-          const aimY = _rayDir.y + (Math.random() - 0.5) * accuracySpread;
+          const aimY = _rayDir.y + (Math.random() - 0.5) * accuracySpread * 0.72;
           const aimZ = _rayDir.z + (Math.random() - 0.5) * accuracySpread;
           _v2.set(aimX, aimY, aimZ).normalize();
 
-          this.raycaster.set(_rayOrigin, _v2);
-          this.raycaster.far = Math.min(spec.range, 55);
-          const blockHits = this.raycaster.intersectObjects([...this.world.raycastMeshes, ...glooMeshes], true);
-          const blockDist = blockHits.length > 0 ? blockHits[0].distance : 55;
+          const maxShotRange = usingSniper ? 95 : 55;
+          let blockDist = maxShotRange;
+          if (largeScale) {
+            const checkLen = Math.min(bestDist + 0.5, maxShotRange);
+            const endX = _rayOrigin.x + _v2.x * checkLen;
+            const endY = _rayOrigin.y + _v2.y * checkLen;
+            const endZ = _rayOrigin.z + _v2.z * checkLen;
+            if (!this.hasFastLineOfSight(_rayOrigin.x, _rayOrigin.y, _rayOrigin.z, endX, endY, endZ)) {
+              blockDist = bestDist * 0.5;
+            }
+          } else {
+            this.raycaster.set(_rayOrigin, _v2);
+            this.raycaster.far = Math.min(spec.range, maxShotRange);
+            const blockHits = this.raycaster.intersectObjects([...this.world.raycastMeshes, ...glooMeshes], true);
+            blockDist = blockHits.length > 0 ? blockHits[0].distance : maxShotRange;
+          }
 
+          const tracerColor = isTeammate ? 0x38bdf8 : usingSniper ? 0xf59e0b : 0xf87171;
           const tracerEnd = _v3.copy(_v1).addScaledVector(_v2, Math.min(bestDist, blockDist));
-          this.spawnTracer(_v1, tracerEnd, isTeammate ? 0x38bdf8 : 0xf87171);
+          this.spawnTracer(_v1, tracerEnd, tracerColor, false);
 
-          // Hit evaluation (check angle tolerance to player or bot)
+          // Hit & Headshot evaluation
           const hitDot = _v2.dot(_rayDir);
-          if (bestDist < blockDist && hitDot > 0.994) {
-            const baseBotDmg = spec.id === 'barrett' ? 95 : spec.damage;
-            const enemyMult = this.activeTeamBSize >= 100 ? 0.34 : 0.48;
-            const rawDmg = baseBotDmg * (isTeammate ? 0.72 : enemyMult);
+          const hitThreshold = usingSniper ? 0.9962 : 0.994;
+          if (bestDist < blockDist && hitDot > hitThreshold) {
+            const baseBotDmg =
+              spec.id === 'barrett'
+                ? 86
+                : spec.id === 'awm'
+                ? 78
+                : spec.id === 'svd'
+                ? 62
+                : spec.damage;
+
+            const baseHsChance = usingSniper
+              ? 0.44
+              : spec.id === 'desert_eagle'
+              ? 0.36
+              : spec.category === 'AR'
+              ? 0.26
+              : 0.18;
+            const hsScale = (playerDodging ? 0.52 : 1.0) * (largeScale ? 0.55 : 1.0);
+            const isHeadshot =
+              (aimingHead && (hitDot > 0.9991 || Math.random() < baseHsChance * hsScale)) ||
+              (!aimingHead && hitDot > 0.9995 && Math.random() < 0.25 * hsScale);
+
             if (targetIsPlayer) {
-              this.damagePlayer(rawDmg, bot.name, spec.name);
+              const enemyMult = this.activeTeamASize >= 100 || this.activeTeamBSize >= 100 ? 0.34 : 0.52;
+              const hsMult = isHeadshot ? (largeScale ? Math.min(1.45, spec.headshotMult) : Math.min(1.85, spec.headshotMult)) : 1;
+              const rawDmg = baseBotDmg * enemyMult * hsMult;
+              this.damagePlayer(rawDmg, bot.name, spec.name, isHeadshot);
             } else if (targetBot) {
-              targetBot.hp -= rawDmg;
+              const hsMult = isHeadshot ? Math.min(2.6, spec.headshotMult) : 1;
+              let botDmg = baseBotDmg * (isTeammate ? 0.72 : largeScale ? 0.48 : 0.56) * hsMult;
+              if (isHeadshot && targetBot.helmetLevel > 0 && targetBot.helmetDurability > 0) {
+                const red = targetBot.helmetLevel === 3 ? 0.45 : targetBot.helmetLevel === 2 ? 0.32 : 0.2;
+                const absorbed = botDmg * red;
+                botDmg -= absorbed;
+                targetBot.helmetDurability = Math.max(0, targetBot.helmetDurability - absorbed);
+                if (targetBot.helmetDurability === 0 && targetBot.rig) targetBot.rig.helmetMesh.visible = false;
+              } else if (!isHeadshot && targetBot.vestLevel > 0 && targetBot.vestDurability > 0) {
+                const red = targetBot.vestLevel === 3 ? 0.42 : targetBot.vestLevel === 2 ? 0.3 : 0.18;
+                const absorbed = botDmg * red;
+                botDmg -= absorbed;
+                targetBot.vestDurability = Math.max(0, targetBot.vestDurability - absorbed);
+                if (targetBot.vestDurability === 0 && targetBot.rig) targetBot.rig.vestMesh.visible = false;
+              }
+              if (isHeadshot) {
+                _v2.set(targetBot.position.x, targetBot.position.y + 1.65, targetBot.position.z);
+                this.spawnHeadshotEffect(_v2, false);
+              }
+              targetBot.hp -= Math.max(1, Math.round(botDmg));
               if (targetBot.hp <= 0) {
-                this.killBot(targetBot, bot.name, spec.name, Math.random() < 0.22, false);
+                this.killBot(targetBot, bot.name, spec.name, isHeadshot, false);
               }
             }
           }
@@ -4302,103 +5199,167 @@ export class GameEngine {
           this.removeBotGlooWall(bot, bot.placedGlooIds[0].id);
         }
 
-        // Autonomous tactical roaming & flanking for both allies and enemies
-        bot.repathTimer -= dt;
-        const tooCloseToPlayer =
-          isTeammate &&
-          Math.hypot(bot.moveTarget.x - this.playerPos.x, bot.moveTarget.z - this.playerPos.z) < 14;
-        if (bot.repathTimer <= 0 || bot.position.distanceTo(bot.moveTarget) < 2.8 || tooCloseToPlayer) {
-          bot.repathTimer = 3.0 + Math.random() * 3.8;
-          bot.strafeDir *= -1;
-
-          // Pick either a flank route near an enemy sector or a spread-out safe zone waypoint
-          const hostilePositions: THREE.Vector3[] = [];
-          for (const other of this.bots) {
-            if (other.alive && !other.parachuting && other.teamId !== bot.teamId) {
-              hostilePositions.push(other.position);
+        // Opportunistic medkit looting when injured and safe
+        let lootingMedkit = false;
+        if (!largeScale && bot.medkits < 3 && bot.hp < bot.maxHp * 0.78) {
+          let nearestDrop: LootDrop | null = null;
+          let nearestDropDist = 14;
+          for (const drop of this.lootDrops) {
+            if (drop.collected || drop.type !== 'medkit') continue;
+            const dd = bot.position.distanceTo(drop.position);
+            if (dd < nearestDropDist) {
+              nearestDropDist = dd;
+              nearestDrop = drop;
             }
           }
-          if (!isTeammate && this.phase === 'combat' && this.hp > 0) {
-            hostilePositions.push(this.playerPos);
-          }
-
-          let chosenX = this.zoneCenter.x;
-          let chosenZ = this.zoneCenter.y;
-          let pickedFlank = false;
-
-          if (hostilePositions.length > 0 && Math.random() < 0.62) {
-            const pick = hostilePositions[Math.floor(Math.random() * hostilePositions.length)];
-            const flankAng = Math.random() * Math.PI * 2;
-            const flankOffset = 20 + Math.random() * 26;
-            chosenX = pick.x + Math.cos(flankAng) * flankOffset;
-            chosenZ = pick.z + Math.sin(flankAng) * flankOffset;
-            // Keep waypoint inside safe zone
-            const dZone = Math.hypot(chosenX - this.zoneCenter.x, chosenZ - this.zoneCenter.y);
-            if (dZone > this.zoneRadius * 0.82) {
-              const scale = (this.zoneRadius * 0.78) / Math.max(1, dZone);
-              chosenX = this.zoneCenter.x + (chosenX - this.zoneCenter.x) * scale;
-              chosenZ = this.zoneCenter.y + (chosenZ - this.zoneCenter.y) * scale;
+          if (nearestDrop) {
+            lootingMedkit = true;
+            if (nearestDropDist < 1.85) {
+              nearestDrop.collected = true;
+              this.scene.remove(nearestDrop.mesh);
+              bot.medkits += 1;
+            } else {
+              const dxM = nearestDrop.position.x - bot.position.x;
+              const dzM = nearestDrop.position.z - bot.position.z;
+              const lenM = Math.max(0.01, Math.hypot(dxM, dzM));
+              moveVecX = dxM / lenM;
+              moveVecZ = dzM / lenM;
+              const desiredYaw = Math.atan2(moveVecX, moveVecZ);
+              const yawDiff = Math.atan2(Math.sin(desiredYaw - bot.yaw), Math.cos(desiredYaw - bot.yaw));
+              bot.yaw += THREE.MathUtils.clamp(yawDiff, -BOT_TURN_SPEED * 1.2 * dt, BOT_TURN_SPEED * 1.2 * dt);
             }
-            pickedFlank = !isTeammate || Math.hypot(chosenX - this.playerPos.x, chosenZ - this.playerPos.z) >= 14;
+          }
+        }
+
+        if (!lootingMedkit) {
+          // Autonomous tactical roaming & flanking for both allies and enemies
+          bot.repathTimer -= dt;
+          const tooCloseToPlayer =
+            isTeammate &&
+            !largeScale &&
+            Math.hypot(bot.moveTarget.x - this.playerPos.x, bot.moveTarget.z - this.playerPos.z) < 14;
+          if (bot.repathTimer <= 0 || bot.position.distanceTo(bot.moveTarget) < 2.8 || tooCloseToPlayer) {
+            bot.repathTimer = 3.0 + Math.random() * 3.8;
+            bot.strafeDir *= -1;
+
+            let chosenX = this.zoneCenter.x;
+            let chosenZ = this.zoneCenter.y;
+            let pickedFlank = false;
+
+            if (largeScale) {
+              const hostilePool = isTeammate ? this.aliveEnemyIndices : this.aliveAllyIndices;
+              if (hostilePool.length > 0 && Math.random() < 0.7) {
+                const pickIdx = hostilePool[Math.floor(Math.random() * hostilePool.length)];
+                const pickPos = this.bots[pickIdx].position;
+                const flankAng = Math.random() * Math.PI * 2;
+                const flankOffset = bot.isSniper ? 28 + Math.random() * 22 : 10 + Math.random() * 24;
+                chosenX = pickPos.x + Math.cos(flankAng) * flankOffset;
+                chosenZ = pickPos.z + Math.sin(flankAng) * flankOffset;
+                pickedFlank = true;
+              } else if (!isTeammate && this.phase === 'combat' && this.hp > 0 && Math.random() < 0.25) {
+                const flankAng = Math.random() * Math.PI * 2;
+                const flankOffset = bot.isSniper ? 32 + Math.random() * 24 : 12 + Math.random() * 22;
+                chosenX = this.playerPos.x + Math.cos(flankAng) * flankOffset;
+                chosenZ = this.playerPos.z + Math.sin(flankAng) * flankOffset;
+                pickedFlank = true;
+              }
+            } else {
+              const hostilePositions: THREE.Vector3[] = [];
+              for (const other of this.bots) {
+                if (other.alive && !other.parachuting && other.teamId !== bot.teamId) {
+                  hostilePositions.push(other.position);
+                }
+              }
+              if (!isTeammate && this.phase === 'combat' && this.hp > 0) {
+                hostilePositions.push(this.playerPos);
+              }
+
+              if (hostilePositions.length > 0 && Math.random() < 0.62) {
+                const pick = hostilePositions[Math.floor(Math.random() * hostilePositions.length)];
+                const flankAng = Math.random() * Math.PI * 2;
+                const flankOffset = bot.isSniper ? 34 + Math.random() * 24 : 20 + Math.random() * 26;
+                chosenX = pick.x + Math.cos(flankAng) * flankOffset;
+                chosenZ = pick.z + Math.sin(flankAng) * flankOffset;
+                const dZone = Math.hypot(chosenX - this.zoneCenter.x, chosenZ - this.zoneCenter.y);
+                if (dZone > this.zoneRadius * 0.82) {
+                  const scale = (this.zoneRadius * 0.78) / Math.max(1, dZone);
+                  chosenX = this.zoneCenter.x + (chosenX - this.zoneCenter.x) * scale;
+                  chosenZ = this.zoneCenter.y + (chosenZ - this.zoneCenter.y) * scale;
+                }
+                pickedFlank = !isTeammate || Math.hypot(chosenX - this.playerPos.x, chosenZ - this.playerPos.z) >= 14;
+              }
+            }
+
+            if (pickedFlank) {
+              const dZone = Math.hypot(chosenX - this.zoneCenter.x, chosenZ - this.zoneCenter.y);
+              if (dZone > this.zoneRadius * 0.84) {
+                const scale = (this.zoneRadius * 0.8) / Math.max(1, dZone);
+                chosenX = this.zoneCenter.x + (chosenX - this.zoneCenter.x) * scale;
+                chosenZ = this.zoneCenter.y + (chosenZ - this.zoneCenter.y) * scale;
+              }
+            } else {
+              for (let attempt = 0; attempt < 4; attempt++) {
+                const ang = Math.random() * Math.PI * 2;
+                const rad = (0.18 + Math.random() * 0.66) * Math.min(this.zoneRadius, 112);
+                chosenX = this.zoneCenter.x + Math.cos(ang) * rad;
+                chosenZ = this.zoneCenter.y + Math.sin(ang) * rad;
+                if (!isTeammate || Math.hypot(chosenX - this.playerPos.x, chosenZ - this.playerPos.z) >= 14) {
+                  break;
+                }
+              }
+            }
+
+            bot.moveTarget.set(
+              THREE.MathUtils.clamp(chosenX, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14),
+              0,
+              THREE.MathUtils.clamp(chosenZ, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14)
+            );
           }
 
-          if (!pickedFlank) {
-            for (let attempt = 0; attempt < 5; attempt++) {
-              const ang = Math.random() * Math.PI * 2;
-              const rad = (0.18 + Math.random() * 0.66) * Math.min(this.zoneRadius, 112);
-              chosenX = this.zoneCenter.x + Math.cos(ang) * rad;
-              chosenZ = this.zoneCenter.y + Math.sin(ang) * rad;
-              if (!isTeammate || Math.hypot(chosenX - this.playerPos.x, chosenZ - this.playerPos.z) >= 16) {
-                break;
+          const toTargetX = bot.moveTarget.x - bot.position.x;
+          const toTargetZ = bot.moveTarget.z - bot.position.z;
+          const tLen = Math.max(0.01, Math.hypot(toTargetX, toTargetZ));
+          moveVecX = toTargetX / tLen;
+          moveVecZ = toTargetZ / tLen;
+
+          // Personal-space separation from local player & nearby bots so both teams fan out naturally
+          if (isTeammate && this.phase === 'combat') {
+            const dxP = bot.position.x - this.playerPos.x;
+            const dzP = bot.position.z - this.playerPos.z;
+            const distP = Math.hypot(dxP, dzP);
+            if (distP > 0.01 && distP < 8.5) {
+              const push = (8.5 - distP) / 8.5;
+              moveVecX += (dxP / distP) * push * 1.65;
+              moveVecZ += (dzP / distP) * push * 1.65;
+            }
+          }
+          if (largeScale) {
+            moveVecX += bot.cachedSepX;
+            moveVecZ += bot.cachedSepZ;
+          } else {
+            for (const other of this.bots) {
+              if (other === bot || !other.alive || other.parachuting) continue;
+              const sameTeam = other.teamId === bot.teamId;
+              const sepRadius = sameTeam ? 5.8 : 3.2;
+              const dxO = bot.position.x - other.position.x;
+              const dzO = bot.position.z - other.position.z;
+              const dO = Math.hypot(dxO, dzO);
+              if (dO > 0.01 && dO < sepRadius) {
+                const push = (sepRadius - dO) / sepRadius;
+                moveVecX += (dxO / dO) * push * (sameTeam ? 1.25 : 0.85);
+                moveVecZ += (dzO / dO) * push * (sameTeam ? 1.25 : 0.85);
               }
             }
           }
 
-          bot.moveTarget.set(
-            THREE.MathUtils.clamp(chosenX, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14),
-            0,
-            THREE.MathUtils.clamp(chosenZ, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14)
-          );
-        }
-
-        const toTargetX = bot.moveTarget.x - bot.position.x;
-        const toTargetZ = bot.moveTarget.z - bot.position.z;
-        const tLen = Math.max(0.01, Math.hypot(toTargetX, toTargetZ));
-        moveVecX = toTargetX / tLen;
-        moveVecZ = toTargetZ / tLen;
-
-        // Personal-space separation from local player & nearby bots so both teams fan out naturally
-        if (isTeammate && this.phase === 'combat') {
-          const dxP = bot.position.x - this.playerPos.x;
-          const dzP = bot.position.z - this.playerPos.z;
-          const distP = Math.hypot(dxP, dzP);
-          if (distP > 0.01 && distP < 9.5) {
-            const push = (9.5 - distP) / 9.5;
-            moveVecX += (dxP / distP) * push * 1.65;
-            moveVecZ += (dzP / distP) * push * 1.65;
+          const moveLen = Math.hypot(moveVecX, moveVecZ);
+          if (moveLen > 0.01) {
+            moveVecX /= moveLen;
+            moveVecZ /= moveLen;
+            const desiredYaw = Math.atan2(moveVecX, moveVecZ);
+            const yawDiff = Math.atan2(Math.sin(desiredYaw - bot.yaw), Math.cos(desiredYaw - bot.yaw));
+            bot.yaw += THREE.MathUtils.clamp(yawDiff, -BOT_TURN_SPEED * 1.2 * dt, BOT_TURN_SPEED * 1.2 * dt);
           }
-        }
-        for (const other of this.bots) {
-          if (other === bot || !other.alive || other.parachuting) continue;
-          const sameTeam = other.teamId === bot.teamId;
-          const sepRadius = sameTeam ? 5.8 : 3.2;
-          const dxO = bot.position.x - other.position.x;
-          const dzO = bot.position.z - other.position.z;
-          const dO = Math.hypot(dxO, dzO);
-          if (dO > 0.01 && dO < sepRadius) {
-            const push = (sepRadius - dO) / sepRadius;
-            moveVecX += (dxO / dO) * push * (sameTeam ? 1.25 : 0.85);
-            moveVecZ += (dzO / dO) * push * (sameTeam ? 1.25 : 0.85);
-          }
-        }
-
-        const moveLen = Math.hypot(moveVecX, moveVecZ);
-        if (moveLen > 0.01) {
-          moveVecX /= moveLen;
-          moveVecZ /= moveLen;
-          const desiredYaw = Math.atan2(moveVecX, moveVecZ);
-          const yawDiff = Math.atan2(Math.sin(desiredYaw - bot.yaw), Math.cos(desiredYaw - bot.yaw));
-          bot.yaw += THREE.MathUtils.clamp(yawDiff, -BOT_TURN_SPEED * 1.2 * dt, BOT_TURN_SPEED * 1.2 * dt);
         }
       }
 
@@ -4409,28 +5370,55 @@ export class GameEngine {
       bot.position.z = THREE.MathUtils.clamp(resolved.z, -ISLAND_RADIUS + 6, ISLAND_RADIUS - 6);
       bot.position.y = groundHeightAt(bot.position.x, bot.position.z, this.mapId);
 
-      bot.rig.root.position.copy(bot.position);
-      bot.rig.root.rotation.y = bot.yaw;
-      if (Math.abs(moveVecX) > 0.05 || Math.abs(moveVecZ) > 0.05) {
+      const isMoving = Math.abs(moveVecX) > 0.05 || Math.abs(moveVecZ) > 0.05;
+      if (isMoving) {
         bot.walkCycle += dt * (botSpeed > 6 ? 12 : 8.5);
-        bot.rig.leftLeg.rotation.x = Math.sin(bot.walkCycle) * 0.5;
-        bot.rig.rightLeg.rotation.x = -Math.sin(bot.walkCycle) * 0.5;
-      } else {
-        bot.rig.leftLeg.rotation.x = THREE.MathUtils.damp(bot.rig.leftLeg.rotation.x, 0, 12, dt);
-        bot.rig.rightLeg.rotation.x = THREE.MathUtils.damp(bot.rig.rightLeg.rotation.x, 0, 12, dt);
       }
+      const legSwing = isMoving ? Math.sin(bot.walkCycle) * 0.5 : 0;
+
+      if (bot.rig) {
+        bot.rig.root.position.copy(bot.position);
+        bot.rig.root.rotation.y = bot.yaw;
+        if (isMoving) {
+          bot.rig.leftLeg.rotation.x = legSwing;
+          bot.rig.rightLeg.rotation.x = -legSwing;
+        } else {
+          bot.rig.leftLeg.rotation.x = THREE.MathUtils.damp(bot.rig.leftLeg.rotation.x, 0, 12, dt);
+          bot.rig.rightLeg.rotation.x = THREE.MathUtils.damp(bot.rig.rightLeg.rotation.x, 0, 12, dt);
+        }
+      } else if (bot.instanceIdx >= 0) {
+        this.updateSwarmBotTransform(bot, legSwing);
+      }
+    }
+
+    if (this.swarmRenderer) {
+      this.flushSwarmMatrices();
     }
   }
 
-  private damagePlayer(amount: number, attackerName: string, weaponName: string) {
+  private damagePlayer(amount: number, attackerName: string, weaponName: string, isHeadshot = false) {
     if (this.phase !== 'combat') return;
     let dmg = amount;
-    if (this.vestLevel > 0 && this.vestDurability > 0 && attackerName !== 'Vòng Bo') {
-      const red = this.vestLevel === 3 ? 0.42 : this.vestLevel === 2 ? 0.3 : 0.18;
-      const absorbed = dmg * red;
-      dmg -= absorbed;
-      this.vestDurability = Math.max(0, this.vestDurability - absorbed);
-      if (this.vestDurability === 0) this.playerRig.vestMesh.visible = false;
+    if (attackerName !== 'Vòng Bo') {
+      if (isHeadshot && this.helmetLevel > 0 && this.helmetDurability > 0) {
+        const red = this.helmetLevel === 3 ? 0.45 : this.helmetLevel === 2 ? 0.32 : 0.2;
+        const absorbed = dmg * red;
+        dmg -= absorbed;
+        this.helmetDurability = Math.max(0, this.helmetDurability - absorbed);
+        if (this.helmetDurability === 0) this.playerRig.helmetMesh.visible = false;
+      } else if (!isHeadshot && this.vestLevel > 0 && this.vestDurability > 0) {
+        const red = this.vestLevel === 3 ? 0.42 : this.vestLevel === 2 ? 0.3 : 0.18;
+        const absorbed = dmg * red;
+        dmg -= absorbed;
+        this.vestDurability = Math.max(0, this.vestDurability - absorbed);
+        if (this.vestDurability === 0) this.playerRig.vestMesh.visible = false;
+      }
+      if (isHeadshot) {
+        soundEngine.playHitmarker(true);
+        if (dmg >= 38) {
+          this.setAnnouncement(`⚠ ${attackerName} BẮN TRÚNG ĐẦU (${weaponName})!`);
+        }
+      }
     }
     this.hp = Math.max(0, this.hp - dmg);
 
@@ -4461,7 +5449,7 @@ export class GameEngine {
         killer: attackerName,
         victim: 'Bạn',
         weapon: weaponName,
-        headshot: false,
+        headshot: isHeadshot,
         isPlayerInvolved: true,
         timestamp: Date.now(),
       });
@@ -4522,7 +5510,7 @@ export class GameEngine {
   }
 
   public applyRemoteDamage(evt: { attackerName: string; damage: number; headshot: boolean; weaponName: string }) {
-    this.damagePlayer(evt.damage, evt.attackerName, evt.weaponName);
+    this.damagePlayer(evt.damage, evt.attackerName, evt.weaponName, evt.headshot);
   }
 
   public handleRemoteKilled(evt: {
@@ -4666,20 +5654,29 @@ export class GameEngine {
         }
       }
     }
+    let allyBlipCount = 0;
+    let enemyBlipCount = 0;
+    const isLargeSwarm = this.bots.length > 40;
+    const maxAllyBlips = isLargeSwarm ? 32 : 999;
+    const maxEnemyBlips = isLargeSwarm ? 36 : 999;
     for (const bot of this.bots) {
       if (bot.teamId === 0) {
-        teammates.push({
-          id: bot.id,
-          name: bot.name.replace('[ĐỘI] ', ''),
-          hp: Math.max(0, Math.ceil(bot.hp)),
-          maxHp: bot.maxHp,
-          alive: bot.alive,
-        });
-        if (bot.alive) {
-          minimapBlips.push({ x: bot.position.x, z: bot.position.z, type: 'teammate' });
+        if (teammates.length < 8) {
+          teammates.push({
+            id: bot.id,
+            name: bot.name.replace('[ĐỘI] ', ''),
+            hp: Math.max(0, Math.ceil(bot.hp)),
+            maxHp: bot.maxHp,
+            alive: bot.alive,
+          });
         }
-      } else if (bot.alive && now - bot.lastFiredAt < 2.0) {
+        if (bot.alive && allyBlipCount < maxAllyBlips) {
+          minimapBlips.push({ x: bot.position.x, z: bot.position.z, type: 'teammate' });
+          allyBlipCount += 1;
+        }
+      } else if (bot.alive && now - bot.lastFiredAt < 2.0 && enemyBlipCount < maxEnemyBlips) {
         minimapBlips.push({ x: bot.position.x, z: bot.position.z, type: 'enemy-firing' });
+        enemyBlipCount += 1;
       }
     }
 
