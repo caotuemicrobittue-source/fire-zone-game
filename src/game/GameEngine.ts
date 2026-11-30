@@ -372,6 +372,9 @@ export class GameEngine {
 
   // Entities
   private bots: BotActor[] = [];
+  private pendingEnemyReserves = 0;
+  private enemyReserveSpawnIdx = 0;
+  private maxActiveEnemies = 36;
   private lootDrops: LootDrop[] = [];
   private tracers: BulletTracer[] = [];
   private headshotBursts: HeadshotBurst[] = [];
@@ -804,19 +807,21 @@ export class GameEngine {
     this.clearLobbyTeammates();
     this.clearMatchEntities();
 
+    const isSwarmMode = this.teamMode === '1v500' || this.activeTeamBSize >= 100;
     const preset = CHARACTER_PRESETS.find((c) => c.id === this.selectedCharId) || CHARACTER_PRESETS[0];
     this.maxHp = 200 + preset.maxHpBonus;
     this.hp = this.maxHp;
-    this.ep = 40;
-    const armorLv = onlineConfig?.startingArmor ?? (onlineConfig?.isDuel ? 2 : 0);
+    this.ep = isSwarmMode ? 100 : 40;
+    const baseArmorLv = onlineConfig?.startingArmor ?? (onlineConfig?.isDuel ? 2 : 0);
+    const armorLv = isSwarmMode ? (Math.max(baseArmorLv, 3) as 0 | 1 | 2 | 3) : baseArmorLv;
     this.vestLevel = armorLv;
     this.vestDurability = armorLv === 3 ? 200 : armorLv === 2 ? 140 : armorLv === 1 ? 80 : 0;
     this.helmetLevel = armorLv;
     this.helmetDurability = armorLv === 3 ? 160 : armorLv === 2 ? 110 : armorLv === 1 ? 65 : 0;
-    this.medkits = this.selectedCharId === 'medic' ? 4 : 2;
-    this.glooWalls = 2;
-    this.grenades = this.infiniteGrenades ? 999 : 2;
-    this.matchCash = 1200;
+    this.medkits = isSwarmMode ? 5 : this.selectedCharId === 'medic' ? 4 : 2;
+    this.glooWalls = isSwarmMode ? 5 : 2;
+    this.grenades = this.infiniteGrenades ? 999 : isSwarmMode ? 8 : 2;
+    this.matchCash = isSwarmMode ? 3500 : 1200;
     this.kills = 0;
     this.damageDealt = 0;
     this.headshots = 0;
@@ -838,14 +843,21 @@ export class GameEngine {
     this.comboLabel = null;
     this.airdropTimer = 14;
 
-    // Start with ONLY Karambit in Melee slot 4
-    this.slots = [
-      null,
-      null,
-      null,
-      { id: 'karambit', ammoInMag: 0, ammoReserve: 0 },
-    ];
-    this.activeSlot = 3;
+    // Start with ONLY Karambit in Melee slot 4 (or starter AR+SMG in 1v500 Swarm Survival)
+    this.slots = isSwarmMode
+      ? [
+          { id: 'scar', ammoInMag: WEAPONS.scar.magSize, ammoReserve: 180 },
+          { id: 'mp40', ammoInMag: WEAPONS.mp40.magSize, ammoReserve: 192 },
+          null,
+          { id: 'karambit', ammoInMag: 0, ammoReserve: 0 },
+        ]
+      : [
+          null,
+          null,
+          null,
+          { id: 'karambit', ammoInMag: 0, ammoReserve: 0 },
+        ];
+    this.activeSlot = isSwarmMode ? 0 : 3;
     this.lastPlayerGunshotAt = -100;
     this.meleeSwingTimer = 0;
     this.inspectTimer = 0;
@@ -861,20 +873,25 @@ export class GameEngine {
     this.rebuildPlayerRig();
     this.playerRig.vestMesh.visible = this.vestLevel > 0;
     this.playerRig.helmetMesh.visible = this.helmetLevel > 0;
-    this.equipWeaponVisual('karambit');
+    this.equipWeaponVisual(isSwarmMode ? 'scar' : 'karambit');
 
-    const isArenaStart = Boolean(onlineConfig?.isDuel || onlineConfig?.startStyle === 'arena');
+    const isArenaStart = Boolean(
+      onlineConfig?.isDuel ||
+        onlineConfig?.startStyle === 'arena' ||
+        (!onlineConfig &&
+          (isSwarmMode || (this.teamMode === 'custom' && this.customConfig.startStyle === 'arena')))
+    );
 
     // Zone reset
     this.zonePhase = 0;
     this.zoneTimer = ZONE_PHASES[0].waitSeconds;
     this.zoneShrinking = false;
     this.zoneCenter.set(0, 0);
-    this.zoneRadius = onlineConfig?.isDuel ? 82 : isArenaStart ? 105 : 150;
+    this.zoneRadius = onlineConfig?.isDuel ? 82 : isSwarmMode ? 128 : isArenaStart ? 105 : 150;
     this.startZoneCenter.set(0, 0);
     this.startZoneRadius = this.zoneRadius;
     this.nextZoneCenter.set(THREE.MathUtils.randFloat(-26, 26), THREE.MathUtils.randFloat(-26, 26));
-    this.nextZoneRadius = onlineConfig?.isDuel ? 34 : isArenaStart ? 42 : ZONE_PHASES[0].targetRadius;
+    this.nextZoneRadius = onlineConfig?.isDuel ? 34 : isSwarmMode ? 64 : isArenaStart ? 42 : ZONE_PHASES[0].targetRadius;
     this.zoneMesh.visible = true;
     this.updateZoneMesh();
 
@@ -909,39 +926,49 @@ export class GameEngine {
       this.spawnBots(botCount, allyAiCount, enemyAiCount, isArenaStart);
     }
 
-    if (isArenaStart && onlineConfig) {
-      const localSeed = onlineConfig.humans.find((h) => h.uid === onlineConfig.localUid);
-      const localTeam = onlineConfig.localTeamId;
-      const sideSlot = onlineConfig.humans
-        .filter((h) => h.teamId === localTeam)
-        .findIndex((h) => h.uid === onlineConfig.localUid);
-      const slot = Math.max(0, sideSlot);
-      const sx = onlineConfig.isDuel
-        ? (localSeed?.spawnIndex ?? 0) === 0
-          ? -24
-          : 24
-        : localTeam === 0
-        ? -34 - (slot % 2) * 3.5
-        : 34 + (slot % 2) * 3.5;
-      const sz = onlineConfig.isDuel
-        ? (localSeed?.spawnIndex ?? 0) === 0
-          ? -6
-          : 6
-        : (slot - 2) * 3.8;
+    if (isArenaStart) {
+      let sx = -24;
+      let sz = 0;
+      if (onlineConfig) {
+        const localSeed = onlineConfig.humans.find((h) => h.uid === onlineConfig.localUid);
+        const localTeam = onlineConfig.localTeamId;
+        const sideSlot = onlineConfig.humans
+          .filter((h) => h.teamId === localTeam)
+          .findIndex((h) => h.uid === onlineConfig.localUid);
+        const slot = Math.max(0, sideSlot);
+        sx = onlineConfig.isDuel
+          ? (localSeed?.spawnIndex ?? 0) === 0
+            ? -24
+            : 24
+          : localTeam === 0
+          ? -34 - (slot % 2) * 3.5
+          : 34 + (slot % 2) * 3.5;
+        sz = onlineConfig.isDuel
+          ? (localSeed?.spawnIndex ?? 0) === 0
+            ? -6
+            : 6
+          : (slot - 2) * 3.8;
+      } else if (isSwarmMode) {
+        sx = 0;
+        sz = 0;
+      } else {
+        sx = -34;
+        sz = 0;
+      }
       const sy = groundHeightAt(sx, sz, this.mapId);
       this.playerPos.set(sx, sy, sz);
       this.playerVelY = 0;
       this.playerGrounded = true;
-      this.playerYaw = Math.atan2(-sx, -sz);
+      this.playerYaw = isSwarmMode ? 0 : Math.atan2(-sx, -sz);
       this.cameraPitch = 0;
       this.planeGroup.visible = false;
       this.playerRig.parachuteGroup.visible = false;
       this.phase = 'combat';
-      const title = onlineConfig.isDuel
+      const title = onlineConfig?.isDuel
         ? 'SOLO 1V1 VỚI BẠN — CHIẾN ĐẤU NGAY!'
-        : `${getTeamModeLabel(this.teamMode, this.activeTeamASize, this.activeTeamBSize).toUpperCase()} (${
-            onlineConfig.aiBotCount === 0 ? 'KHÔNG AI' : `${onlineConfig.humans.length} NGƯỜI + ${onlineConfig.aiBotCount} AI`
-          }) — CHIẾN ĐẤU NGAY!`;
+        : isSwarmMode
+        ? `${getTeamModeLabel(this.teamMode, this.activeTeamASize, this.activeTeamBSize).toUpperCase()} — TIÊU DIỆT ${this.activeTeamBSize} KẺ ĐỊCH!`
+        : `${getTeamModeLabel(this.teamMode, this.activeTeamASize, this.activeTeamBSize).toUpperCase()} — CHIẾN ĐẤU NGAY!`;
       this.setAnnouncement(title);
       this.requestPointerLock();
       this.emitHud();
@@ -981,31 +1008,45 @@ export class GameEngine {
       this.playerRig.root.visible = true;
       this.playerRig.parachuteGroup.visible = true;
 
-      // Sync squad teammates to jump right beside the player
+      // Teammates jump out and disperse toward independent landing sectors around the island
       let tmIdx = 0;
+      const totalTeammates = Math.max(1, this.bots.filter((b) => b.teamId === 0).length);
       for (const bot of this.bots) {
         if (bot.teamId !== 0) continue;
-        const [ox, oz] = SQUAD_WING_OFFSETS[tmIdx % SQUAD_WING_OFFSETS.length];
-        tmIdx += 1;
-        bot.position.set(this.playerPos.x + ox, this.playerPos.y, this.playerPos.z + oz);
-        bot.velocityY = -6.5;
+        const spreadAng =
+          (tmIdx / totalTeammates) * Math.PI * 2 + (Math.random() - 0.5) * 0.6;
+        const dropDist = 20 + (tmIdx % 3) * 14 + Math.random() * 14;
+        const dropX = THREE.MathUtils.clamp(
+          this.playerPos.x + Math.cos(spreadAng) * dropDist,
+          -ISLAND_RADIUS + 20,
+          ISLAND_RADIUS - 20
+        );
+        const dropZ = THREE.MathUtils.clamp(
+          this.playerPos.z + Math.sin(spreadAng) * dropDist,
+          -ISLAND_RADIUS + 20,
+          ISLAND_RADIUS - 20
+        );
+        bot.position.set(
+          this.playerPos.x + Math.cos(spreadAng) * (3 + (tmIdx % 4) * 1.5),
+          this.playerPos.y + (tmIdx % 3) * 1.2,
+          this.playerPos.z + Math.sin(spreadAng) * (3 + (tmIdx % 4) * 1.5)
+        );
+        bot.moveTarget.set(dropX, 0, dropZ);
+        bot.repathTimer = 0.4 + Math.random() * 1.4;
+        bot.velocityY = -6.2 - Math.random() * 2.2;
         bot.parachuting = true;
         bot.rig.root.visible = true;
         bot.rig.parachuteGroup.visible = true;
         bot.rig.root.position.copy(bot.position);
+        tmIdx += 1;
       }
 
       this.setAnnouncement('ĐANG NHẢY DÙ — DÙNG WASD ĐỂ LÁI HƯỚNG ĐÁP!');
       this.requestPointerLock();
       this.emitHud();
     } else if (this.phase === 'parachute') {
-      // Quick dive / cut chute
+      // Quick dive / cut chute for local player only
       this.playerVelY = -18;
-      for (const bot of this.bots) {
-        if (bot.teamId === 0 && bot.parachuting) {
-          bot.velocityY = -18;
-        }
-      }
     }
   }
 
@@ -1397,6 +1438,9 @@ export class GameEngine {
       this.scene.remove(bot.rig.root);
     }
     this.bots = [];
+    this.pendingEnemyReserves = 0;
+    this.enemyReserveSpawnIdx = 0;
+    this.maxActiveEnemies = 36;
     for (const drop of this.lootDrops) {
       this.scene.remove(drop.mesh);
     }
@@ -1637,7 +1681,15 @@ export class GameEngine {
     const teammateWeapons: WeaponId[] = ['scar', 'groza', 'm4a1', 'famas', 'mp40', 'ak47', 'vector', 'thompson', 'barrett'];
     const twoTeam = this.isTwoTeamMode();
     const teammateCount = Math.max(0, Math.min(count, allyAiCount));
-    const totalToSpawn = enemyAiCount !== undefined ? Math.min(count, teammateCount + Math.max(0, enemyAiCount)) : count;
+    const requestedEnemies =
+      enemyAiCount !== undefined ? Math.max(0, enemyAiCount) : Math.max(0, count - teammateCount);
+    const MAX_ACTIVE_ENEMIES = 36;
+    const activeEnemyCount = Math.min(requestedEnemies, MAX_ACTIVE_ENEMIES);
+    this.maxActiveEnemies = MAX_ACTIVE_ENEMIES;
+    this.pendingEnemyReserves = Math.max(0, requestedEnemies - activeEnemyCount);
+    this.enemyReserveSpawnIdx = activeEnemyCount;
+    const totalToSpawn = teammateCount + activeEnemyCount;
+    const isSwarmRing = requestedEnemies >= 40;
 
     // Precompute shared drop anchors and synchronized altitudes per enemy team
     const teamAnchors = new Map<number, { x: number; z: number; startY: number; yaw: number }>();
@@ -1681,7 +1733,14 @@ export class GameEngine {
       let startY: number;
       let initialYaw = Math.random() * Math.PI * 2;
 
-      if (arenaStart) {
+      if (arenaStart && isSwarmRing && !isTeammate) {
+        const ringAng = (teamSlot / Math.max(1, activeEnemyCount)) * Math.PI * 2 + Math.random() * 0.35;
+        const ringDist = 34 + (teamSlot % 4) * 14 + Math.random() * 10;
+        bx = THREE.MathUtils.clamp(Math.cos(ringAng) * ringDist, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14);
+        bz = THREE.MathUtils.clamp(Math.sin(ringAng) * ringDist, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14);
+        startY = groundHeightAt(bx, bz, this.mapId);
+        initialYaw = Math.atan2(-bx, -bz);
+      } else if (arenaStart) {
         bx = isTeammate ? -34 - (teamSlot % 3) * 3.5 : 34 + (teamSlot % 3) * 3.5;
         bz = ((teamSlot % 8) - 3.5) * 3.8;
         startY = groundHeightAt(bx, bz, this.mapId);
@@ -1694,18 +1753,23 @@ export class GameEngine {
         startY = 34 + Math.random() * 18;
       } else if ((twoTeam || this.teamMode === 'squad') && teamAnchors.has(teamId)) {
         const anchor = teamAnchors.get(teamId)!;
-        const [ox, oz] = teamSlot === 0 ? [0, 0] : SQUAD_WING_OFFSETS[(teamSlot - 1) % SQUAD_WING_OFFSETS.length];
-        const sinA = Math.sin(anchor.yaw);
-        const cosA = Math.cos(anchor.yaw);
-        const rightX = -cosA;
-        const rightZ = sinA;
-        bx = THREE.MathUtils.clamp(anchor.x + rightX * ox + sinA * oz, -ISLAND_RADIUS + 12, ISLAND_RADIUS - 12);
-        bz = THREE.MathUtils.clamp(anchor.z + rightZ * ox + cosA * oz, -ISLAND_RADIUS + 12, ISLAND_RADIUS - 12);
-        startY = anchor.startY;
-        initialYaw = anchor.yaw;
+        const spreadAng = (teamSlot / Math.max(1, totalToSpawn)) * Math.PI * 2 + Math.random() * 0.9;
+        const spreadDist = 14 + (teamSlot % 4) * 11 + Math.random() * 14;
+        bx = THREE.MathUtils.clamp(
+          anchor.x + Math.cos(spreadAng) * spreadDist,
+          -ISLAND_RADIUS + 14,
+          ISLAND_RADIUS - 14
+        );
+        bz = THREE.MathUtils.clamp(
+          anchor.z + Math.sin(spreadAng) * spreadDist,
+          -ISLAND_RADIUS + 14,
+          ISLAND_RADIUS - 14
+        );
+        startY = anchor.startY + (teamSlot % 4) * 2.2;
+        initialYaw = Math.atan2(-bx, -bz) + (Math.random() - 0.5) * 0.8;
       } else {
-        const ang = (i / Math.max(1, totalToSpawn)) * Math.PI * 2 + Math.random() * 0.35;
-        const dist = 34 + Math.random() * 72;
+        const ang = (i / Math.max(1, totalToSpawn)) * Math.PI * 2 + Math.random() * 0.55;
+        const dist = 30 + Math.random() * 78;
         bx = Math.cos(ang) * dist;
         bz = Math.sin(ang) * dist;
         startY = 34 + Math.random() * 18;
@@ -1761,8 +1825,18 @@ export class GameEngine {
         yaw: initialYaw,
         fireCooldown: 0.8 + Math.random() * 1.2,
         lastFiredAt: -10,
-        moveTarget: new THREE.Vector3(bx * 0.5, 0, bz * 0.5),
-        repathTimer: 1 + Math.random() * 2,
+        moveTarget: arenaStart
+          ? new THREE.Vector3(
+              isTeammate ? -2 + Math.random() * 28 : 2 - Math.random() * 28,
+              0,
+              ((teamSlot % 7) - 3) * 14 + (Math.random() - 0.5) * 12
+            )
+          : new THREE.Vector3(
+              THREE.MathUtils.clamp(bx + (Math.random() - 0.5) * 45, -ISLAND_RADIUS + 18, ISLAND_RADIUS - 18),
+              0,
+              THREE.MathUtils.clamp(bz + (Math.random() - 0.5) * 45, -ISLAND_RADIUS + 18, ISLAND_RADIUS - 18)
+            ),
+        repathTimer: arenaStart ? 0.4 + Math.random() * 1.4 : 1 + Math.random() * 2,
         strafeDir: Math.random() > 0.5 ? 1 : -1,
         walkCycle: Math.random() * 6,
         glooCooldown: 0,
@@ -2235,6 +2309,19 @@ export class GameEngine {
     bot.alive = false;
     bot.rig.root.visible = false;
 
+    // Prune excess ground loot in large swarm modes (1v500) to keep 60 FPS
+    if (this.lootDrops.length > 55) {
+      let pruned = 0;
+      this.lootDrops = this.lootDrops.filter((drop) => {
+        if (drop.collected || pruned < 8) {
+          this.scene.remove(drop.mesh);
+          pruned += 1;
+          return false;
+        }
+        return true;
+      });
+    }
+
     // Drop bot's loot on the ground
     const ly = groundHeightAt(bot.position.x, bot.position.z, this.mapId);
     this.createLootDrop('weapon', new THREE.Vector3(bot.position.x, ly, bot.position.z), bot.weaponId);
@@ -2267,6 +2354,15 @@ export class GameEngine {
         this.ep = Math.min(this.maxEp, this.ep + 25);
         this.hp = Math.min(this.maxHp, this.hp + 20);
       }
+      // Swarm survival sustain in 1v500: restore HP/EP & reserve ammo on kill
+      if (this.activeTeamBSize >= 100) {
+        this.hp = Math.min(this.maxHp, this.hp + 22);
+        this.ep = Math.min(this.maxEp, this.ep + 20);
+        const activeSlotObj = this.slots[this.activeSlot];
+        if (activeSlotObj && !WEAPONS[activeSlotObj.id].isMelee) {
+          activeSlotObj.ammoReserve += 24;
+        }
+      }
     }
 
     this.pushKillFeed({
@@ -2279,7 +2375,62 @@ export class GameEngine {
       timestamp: Date.now(),
     });
 
+    this.refillEnemyWaveIfNeeded();
     this.checkVictoryCondition();
+  }
+
+  private refillEnemyWaveIfNeeded() {
+    if (this.pendingEnemyReserves <= 0 || this.phase !== 'combat') return;
+    let aliveEnemies = 0;
+    for (const b of this.bots) {
+      if (b.alive && b.teamId !== 0) aliveEnemies += 1;
+    }
+    let guard = 0;
+    while (aliveEnemies < this.maxActiveEnemies && this.pendingEnemyReserves > 0 && guard < 8) {
+      const deadBot = this.bots.find((b) => !b.alive && b.teamId !== 0);
+      if (!deadBot) break;
+      guard += 1;
+      this.pendingEnemyReserves -= 1;
+      this.enemyReserveSpawnIdx += 1;
+      aliveEnemies += 1;
+
+      // Spawn reinforcement parachuting into safe zone at least 26m away from player
+      let sx = 0;
+      let sz = 0;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const ang = Math.random() * Math.PI * 2;
+        const rad = (0.42 + Math.random() * 0.4) * Math.min(this.zoneRadius, 118);
+        sx = THREE.MathUtils.clamp(this.zoneCenter.x + Math.cos(ang) * rad, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14);
+        sz = THREE.MathUtils.clamp(this.zoneCenter.y + Math.sin(ang) * rad, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14);
+        if (Math.hypot(sx - this.playerPos.x, sz - this.playerPos.z) >= 26) break;
+      }
+
+      const startY = 24 + Math.random() * 10;
+      deadBot.alive = true;
+      deadBot.hp = 135;
+      deadBot.maxHp = 135;
+      deadBot.isHealing = false;
+      deadBot.healTimer = 0;
+      deadBot.medkits = 1;
+      deadBot.spottedPlayer = false;
+      deadBot.playerMemoryTimer = 0;
+      deadBot.hadLosLastFrame = false;
+      deadBot.parachuting = true;
+      deadBot.velocityY = -9.5;
+      deadBot.position.set(sx, startY, sz);
+      deadBot.moveTarget.set(
+        THREE.MathUtils.clamp(sx + (Math.random() - 0.5) * 28, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14),
+        0,
+        THREE.MathUtils.clamp(sz + (Math.random() - 0.5) * 28, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14)
+      );
+      deadBot.repathTimer = 1.5 + Math.random() * 2;
+      deadBot.name = `${BOT_NAMES[this.enemyReserveSpawnIdx % BOT_NAMES.length]} #${this.enemyReserveSpawnIdx + 1}`;
+      deadBot.rig.parachuteGroup.visible = true;
+      deadBot.rig.root.visible = true;
+      deadBot.rig.root.position.copy(deadBot.position);
+      deadBot.yaw = Math.atan2(this.playerPos.x - sx, this.playerPos.z - sz);
+      deadBot.rig.root.rotation.y = deadBot.yaw;
+    }
   }
 
   private checkVictoryCondition() {
@@ -2289,7 +2440,7 @@ export class GameEngine {
     for (const rp of this.remotePlayers.values()) {
       if (rp.alive && rp.teamId !== 0) aliveEnemyHumans += 1;
     }
-    if (aliveEnemyBots === 0 && aliveEnemyHumans === 0) {
+    if (aliveEnemyBots === 0 && aliveEnemyHumans === 0 && this.pendingEnemyReserves === 0) {
       this.phase = 'victory';
       this.placement = 1;
       this.finalizeMatchRank(true);
@@ -2633,25 +2784,6 @@ export class GameEngine {
       this.playerRig.parachuteGroup.visible = false;
       this.planeGroup.visible = false;
       this.phase = 'combat';
-
-      // Land squad teammates right next to the player
-      let tmIdx = 0;
-      for (const bot of this.bots) {
-        if (bot.teamId !== 0 || !bot.alive) continue;
-        const [ox, oz] = SQUAD_WING_OFFSETS[tmIdx % SQUAD_WING_OFFSETS.length];
-        tmIdx += 1;
-        const tx = THREE.MathUtils.clamp(this.playerPos.x + ox, -ISLAND_RADIUS + 6, ISLAND_RADIUS - 6);
-        const tz = THREE.MathUtils.clamp(this.playerPos.z + oz, -ISLAND_RADIUS + 6, ISLAND_RADIUS - 6);
-        bot.position.set(tx, groundHeightAt(tx, tz, this.mapId), tz);
-        bot.velocityY = 0;
-        bot.parachuting = false;
-        bot.rig.parachuteGroup.visible = false;
-        bot.rig.root.visible = true;
-        bot.rig.root.position.copy(bot.position);
-        bot.yaw = this.playerYaw;
-        bot.rig.root.rotation.y = bot.yaw;
-      }
-
       this.setAnnouncement('ĐÃ TIẾP ĐẤT — NHẶT VŨ KHÍ VÀ SINH TỒN!');
       this.emitHud();
     }
@@ -3748,7 +3880,8 @@ export class GameEngine {
   private updateZone(dt: number) {
     if (this.zonePhase >= ZONE_PHASES.length) return;
     const cfg = ZONE_PHASES[this.zonePhase];
-    this.zoneTimer -= dt;
+    const zoneStep = this.activeTeamBSize >= 100 ? dt * 0.35 : dt;
+    this.zoneTimer -= zoneStep;
 
     if (!this.zoneShrinking && this.zoneTimer <= 0) {
       this.zoneShrinking = true;
@@ -3869,53 +4002,27 @@ export class GameEngine {
   private updateBots(dt: number) {
     const now = this.clock.getElapsedTime();
     const glooMeshes = this.world.glooColliders.map((g) => g.mesh);
-    let teammateOrder = 0;
-    const enemyLeaders = new Map<number, BotActor>();
-    const enemySlots = new Map<string, number>();
-    if (this.isTwoTeamMode() || this.teamMode === 'squad') {
-      const teamCounts = new Map<number, number>();
-      for (const b of this.bots) {
-        if (!b.alive || b.teamId === 0) continue;
-        const slot = teamCounts.get(b.teamId) ?? 0;
-        teamCounts.set(b.teamId, slot + 1);
-        enemySlots.set(b.id, slot);
-        if (!b.parachuting && !enemyLeaders.has(b.teamId)) {
-          enemyLeaders.set(b.teamId, b);
-        }
-      }
-    }
 
     for (const bot of this.bots) {
       if (!bot.alive) continue;
 
       const isTeammate = bot.teamId === 0;
-      const tmSlot = isTeammate ? teammateOrder++ : 0;
 
       if (bot.parachuting) {
-        if (isTeammate) {
-          if (this.phase === 'plane') {
-            bot.position.copy(this.planePos);
-            bot.rig.root.visible = false;
-            continue;
-          }
-          const [ox, oz] = SQUAD_WING_OFFSETS[tmSlot % SQUAD_WING_OFFSETS.length];
-          const targetX = this.playerPos.x + ox;
-          const targetZ = this.playerPos.z + oz;
-          bot.position.x = THREE.MathUtils.damp(bot.position.x, targetX, 8, dt);
-          bot.position.z = THREE.MathUtils.damp(bot.position.z, targetZ, 8, dt);
-          bot.position.y += bot.velocityY * dt;
-          const floorY = groundHeightAt(bot.position.x, bot.position.z, this.mapId);
-          if (bot.position.y <= floorY) {
-            bot.position.y = floorY;
-            bot.parachuting = false;
-            bot.rig.parachuteGroup.visible = false;
-          }
-          bot.rig.root.visible = true;
-          bot.rig.root.position.copy(bot.position);
-          bot.rig.root.rotation.y = this.playerYaw;
+        if (isTeammate && this.phase === 'plane') {
+          bot.position.copy(this.planePos);
+          bot.rig.root.visible = false;
           continue;
         }
-
+        const dx = bot.moveTarget.x - bot.position.x;
+        const dz = bot.moveTarget.z - bot.position.z;
+        const dHoriz = Math.hypot(dx, dz);
+        if (dHoriz > 1.2) {
+          const glideSpeed = Math.min(9.5, dHoriz * 1.2);
+          bot.position.x += (dx / dHoriz) * glideSpeed * dt;
+          bot.position.z += (dz / dHoriz) * glideSpeed * dt;
+          bot.yaw = Math.atan2(dx, dz);
+        }
         bot.position.y += bot.velocityY * dt;
         const floorY = groundHeightAt(bot.position.x, bot.position.z, this.mapId);
         if (bot.position.y <= floorY) {
@@ -3923,7 +4030,9 @@ export class GameEngine {
           bot.parachuting = false;
           bot.rig.parachuteGroup.visible = false;
         }
+        bot.rig.root.visible = true;
         bot.rig.root.position.copy(bot.position);
+        bot.rig.root.rotation.y = bot.yaw;
         continue;
       }
 
@@ -4043,9 +4152,10 @@ export class GameEngine {
       }
       bot.hadLosLastFrame = hasLos;
 
-      // Smart Teammate Healing & Tactical Bom Keo cover
-      if (isTeammate && this.phase === 'combat') {
-        if (!bot.isHealing && bot.medkits > 0 && bot.hp < bot.maxHp * 0.58) {
+      // Tactical Healing & Bom Keo cover for both teammates and enemies
+      if (this.phase === 'combat') {
+        const healThreshold = isTeammate ? 0.58 : 0.48;
+        if (!bot.isHealing && bot.medkits > 0 && bot.hp < bot.maxHp * healThreshold) {
           if (bot.glooCooldown <= 0) {
             const coverYaw = targetPos
               ? Math.atan2(targetPos.x - bot.position.x, targetPos.z - bot.position.z)
@@ -4053,8 +4163,8 @@ export class GameEngine {
             this.placeBotGlooWall(bot, coverYaw);
           }
           bot.isHealing = true;
-          bot.healTimer = 2.1;
-        } else if (!bot.isHealing && bot.hp < bot.maxHp * 0.72 && hasLos && targetPos && bot.glooCooldown <= 0) {
+          bot.healTimer = isTeammate ? 2.1 : 2.5;
+        } else if (!bot.isHealing && bot.hp < bot.maxHp * 0.7 && hasLos && targetPos && bot.glooCooldown <= 0) {
           const coverYaw = Math.atan2(targetPos.x - bot.position.x, targetPos.z - bot.position.z);
           this.placeBotGlooWall(bot, coverYaw);
         }
@@ -4065,7 +4175,7 @@ export class GameEngine {
           if (bot.healTimer <= 0) {
             bot.isHealing = false;
             bot.medkits -= 1;
-            bot.hp = Math.min(bot.maxHp, bot.hp + 85);
+            bot.hp = Math.min(bot.maxHp, bot.hp + (isTeammate ? 85 : 65));
             for (const g of bot.placedGlooIds) {
               g.timer = Math.min(g.timer, 0.55);
             }
@@ -4075,11 +4185,11 @@ export class GameEngine {
         }
       }
 
-      // Movement AI: prioritize Safe Zone -> Healing cover -> Karambit CQC -> Ranged Firefight -> Close Wingman Escort / Patrol
+      // Movement AI: prioritize Safe Zone -> Healing cover -> Karambit CQC -> Ranged Firefight -> Autonomous Tactical Roaming
       const distFromZone = Math.hypot(bot.position.x - this.zoneCenter.x, bot.position.z - this.zoneCenter.y);
       let moveVecX = 0;
       let moveVecZ = 0;
-      let botSpeed = isTeammate ? 5.6 : 4.6;
+      let botSpeed = isTeammate ? 5.6 : 4.9;
 
       if (distFromZone > this.zoneRadius * 0.85) {
         this.swapBotWeaponVisual(bot, bot.weaponId);
@@ -4087,7 +4197,7 @@ export class GameEngine {
         bot.yaw = ang;
         moveVecX = Math.sin(ang);
         moveVecZ = Math.cos(ang);
-      } else if (isTeammate && bot.isHealing) {
+      } else if (bot.isHealing) {
         // Hold behind Bom Keo cover while healing
         botSpeed = 0;
       } else if (isTeammate && targetBot && bestDist <= 8.0) {
@@ -4174,7 +4284,8 @@ export class GameEngine {
           const hitDot = _v2.dot(_rayDir);
           if (bestDist < blockDist && hitDot > 0.994) {
             const baseBotDmg = spec.id === 'barrett' ? 95 : spec.damage;
-            const rawDmg = baseBotDmg * (isTeammate ? 0.72 : 0.48);
+            const enemyMult = this.activeTeamBSize >= 100 ? 0.34 : 0.48;
+            const rawDmg = baseBotDmg * (isTeammate ? 0.72 : enemyMult);
             if (targetIsPlayer) {
               this.damagePlayer(rawDmg, bot.name, spec.name);
             } else if (targetBot) {
@@ -4185,76 +4296,110 @@ export class GameEngine {
             }
           }
         }
-      } else if (isTeammate && this.phase === 'combat') {
+      } else {
         this.swapBotWeaponVisual(bot, bot.weaponId);
-        // If teammate placed a gloo wall and threat is gone, clear it to push smoothly with player
         if (bot.placedGlooIds.length > 0 && !bot.isHealing) {
           this.removeBotGlooWall(bot, bot.placedGlooIds[0].id);
         }
-        // Teammate escorts closely beside player in tight wingman formation
-        const [ox, oz] = SQUAD_WING_OFFSETS[tmSlot % SQUAD_WING_OFFSETS.length];
-        const sinY = Math.sin(this.playerYaw);
-        const cosY = Math.cos(this.playerYaw);
-        const rightX = -cosY;
-        const rightZ = sinY;
-        const escortX = this.playerPos.x + rightX * ox + sinY * oz;
-        const escortZ = this.playerPos.z + rightZ * ox + cosY * oz;
-        const dEscort = Math.hypot(escortX - bot.position.x, escortZ - bot.position.z);
-        if (dEscort > 1.4) {
-          const ang = Math.atan2(escortX - bot.position.x, escortZ - bot.position.z);
-          bot.yaw = ang;
-          moveVecX = Math.sin(ang);
-          moveVecZ = Math.cos(ang);
-          if (dEscort > 10) botSpeed = 7.2;
-        } else {
-          bot.yaw = this.playerYaw;
-        }
-      } else if (
-        !isTeammate &&
-        (this.isTwoTeamMode() || this.teamMode === 'squad') &&
-        enemyLeaders.has(bot.teamId) &&
-        enemyLeaders.get(bot.teamId)!.id !== bot.id
-      ) {
-        // Enemy squadmates stay grouped beside their team leader in 10v10 / 4v4
-        this.swapBotWeaponVisual(bot, bot.weaponId);
-        const leader = enemyLeaders.get(bot.teamId)!;
-        const slotIdx = Math.max(1, enemySlots.get(bot.id) ?? 1);
-        const [ox, oz] = SQUAD_WING_OFFSETS[(slotIdx - 1) % SQUAD_WING_OFFSETS.length];
-        const sinL = Math.sin(leader.yaw);
-        const cosL = Math.cos(leader.yaw);
-        const rightX = -cosL;
-        const rightZ = sinL;
-        const formX = leader.position.x + rightX * ox + sinL * oz;
-        const formZ = leader.position.z + rightZ * ox + cosL * oz;
-        const dForm = Math.hypot(formX - bot.position.x, formZ - bot.position.z);
-        if (dForm > 1.6) {
-          const ang = Math.atan2(formX - bot.position.x, formZ - bot.position.z);
-          bot.yaw = ang;
-          moveVecX = Math.sin(ang);
-          moveVecZ = Math.cos(ang);
-          if (dForm > 9) botSpeed = 6.2;
-        } else {
-          bot.yaw = leader.yaw;
-        }
-      } else {
-        this.swapBotWeaponVisual(bot, bot.weaponId);
-        // Patrol / roam toward waypoint
+
+        // Autonomous tactical roaming & flanking for both allies and enemies
         bot.repathTimer -= dt;
-        if (bot.repathTimer <= 0 || bot.position.distanceTo(bot.moveTarget) < 2.5) {
-          bot.repathTimer = 3.5 + Math.random() * 4;
+        const tooCloseToPlayer =
+          isTeammate &&
+          Math.hypot(bot.moveTarget.x - this.playerPos.x, bot.moveTarget.z - this.playerPos.z) < 14;
+        if (bot.repathTimer <= 0 || bot.position.distanceTo(bot.moveTarget) < 2.8 || tooCloseToPlayer) {
+          bot.repathTimer = 3.0 + Math.random() * 3.8;
           bot.strafeDir *= -1;
-          const ang = Math.random() * Math.PI * 2;
-          const rad = Math.random() * Math.min(this.zoneRadius * 0.75, 95);
+
+          // Pick either a flank route near an enemy sector or a spread-out safe zone waypoint
+          const hostilePositions: THREE.Vector3[] = [];
+          for (const other of this.bots) {
+            if (other.alive && !other.parachuting && other.teamId !== bot.teamId) {
+              hostilePositions.push(other.position);
+            }
+          }
+          if (!isTeammate && this.phase === 'combat' && this.hp > 0) {
+            hostilePositions.push(this.playerPos);
+          }
+
+          let chosenX = this.zoneCenter.x;
+          let chosenZ = this.zoneCenter.y;
+          let pickedFlank = false;
+
+          if (hostilePositions.length > 0 && Math.random() < 0.62) {
+            const pick = hostilePositions[Math.floor(Math.random() * hostilePositions.length)];
+            const flankAng = Math.random() * Math.PI * 2;
+            const flankOffset = 20 + Math.random() * 26;
+            chosenX = pick.x + Math.cos(flankAng) * flankOffset;
+            chosenZ = pick.z + Math.sin(flankAng) * flankOffset;
+            // Keep waypoint inside safe zone
+            const dZone = Math.hypot(chosenX - this.zoneCenter.x, chosenZ - this.zoneCenter.y);
+            if (dZone > this.zoneRadius * 0.82) {
+              const scale = (this.zoneRadius * 0.78) / Math.max(1, dZone);
+              chosenX = this.zoneCenter.x + (chosenX - this.zoneCenter.x) * scale;
+              chosenZ = this.zoneCenter.y + (chosenZ - this.zoneCenter.y) * scale;
+            }
+            pickedFlank = !isTeammate || Math.hypot(chosenX - this.playerPos.x, chosenZ - this.playerPos.z) >= 14;
+          }
+
+          if (!pickedFlank) {
+            for (let attempt = 0; attempt < 5; attempt++) {
+              const ang = Math.random() * Math.PI * 2;
+              const rad = (0.18 + Math.random() * 0.66) * Math.min(this.zoneRadius, 112);
+              chosenX = this.zoneCenter.x + Math.cos(ang) * rad;
+              chosenZ = this.zoneCenter.y + Math.sin(ang) * rad;
+              if (!isTeammate || Math.hypot(chosenX - this.playerPos.x, chosenZ - this.playerPos.z) >= 16) {
+                break;
+              }
+            }
+          }
+
           bot.moveTarget.set(
-            this.zoneCenter.x + Math.cos(ang) * rad,
+            THREE.MathUtils.clamp(chosenX, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14),
             0,
-            this.zoneCenter.y + Math.sin(ang) * rad
+            THREE.MathUtils.clamp(chosenZ, -ISLAND_RADIUS + 14, ISLAND_RADIUS - 14)
           );
         }
-        const ang = Math.atan2(bot.moveTarget.x - bot.position.x, bot.moveTarget.z - bot.position.z);
-        bot.yaw = ang;
-        moveVecX = Math.sin(ang);
-        moveVecZ = Math.cos(ang);
+
+        const toTargetX = bot.moveTarget.x - bot.position.x;
+        const toTargetZ = bot.moveTarget.z - bot.position.z;
+        const tLen = Math.max(0.01, Math.hypot(toTargetX, toTargetZ));
+        moveVecX = toTargetX / tLen;
+        moveVecZ = toTargetZ / tLen;
+
+        // Personal-space separation from local player & nearby bots so both teams fan out naturally
+        if (isTeammate && this.phase === 'combat') {
+          const dxP = bot.position.x - this.playerPos.x;
+          const dzP = bot.position.z - this.playerPos.z;
+          const distP = Math.hypot(dxP, dzP);
+          if (distP > 0.01 && distP < 9.5) {
+            const push = (9.5 - distP) / 9.5;
+            moveVecX += (dxP / distP) * push * 1.65;
+            moveVecZ += (dzP / distP) * push * 1.65;
+          }
+        }
+        for (const other of this.bots) {
+          if (other === bot || !other.alive || other.parachuting) continue;
+          const sameTeam = other.teamId === bot.teamId;
+          const sepRadius = sameTeam ? 5.8 : 3.2;
+          const dxO = bot.position.x - other.position.x;
+          const dzO = bot.position.z - other.position.z;
+          const dO = Math.hypot(dxO, dzO);
+          if (dO > 0.01 && dO < sepRadius) {
+            const push = (sepRadius - dO) / sepRadius;
+            moveVecX += (dxO / dO) * push * (sameTeam ? 1.25 : 0.85);
+            moveVecZ += (dzO / dO) * push * (sameTeam ? 1.25 : 0.85);
+          }
+        }
+
+        const moveLen = Math.hypot(moveVecX, moveVecZ);
+        if (moveLen > 0.01) {
+          moveVecX /= moveLen;
+          moveVecZ /= moveLen;
+          const desiredYaw = Math.atan2(moveVecX, moveVecZ);
+          const yawDiff = Math.atan2(Math.sin(desiredYaw - bot.yaw), Math.cos(desiredYaw - bot.yaw));
+          bot.yaw += THREE.MathUtils.clamp(yawDiff, -BOT_TURN_SPEED * 1.2 * dt, BOT_TURN_SPEED * 1.2 * dt);
+        }
       }
 
       const nx = bot.position.x + moveVecX * botSpeed * dt;
@@ -4550,7 +4695,10 @@ export class GameEngine {
     }
 
     const aliveAllies = (this.hp > 0 ? 1 : 0) + remoteAliveAllies + this.bots.filter((b) => b.alive && b.teamId === 0).length;
-    const aliveEnemies = remoteAliveEnemies + this.bots.filter((b) => b.alive && b.teamId !== 0).length;
+    const aliveEnemies =
+      remoteAliveEnemies +
+      this.bots.filter((b) => b.alive && b.teamId !== 0).length +
+      this.pendingEnemyReserves;
     const healDuration = this.selectedCharId === 'medic' ? 1.32 : 2.2;
     const totalMatchPlayers = this.isDuelMatch
       ? 2

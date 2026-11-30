@@ -701,6 +701,7 @@ export function LobbyOverlay({
                   { id: '5v5', label: '5v5' },
                   { id: '10v10', label: '10v10' },
                   { id: '2v10', label: '2v10' },
+                  { id: '1v500', label: '1v500' },
                   { id: 'custom', label: 'Tùy Chỉnh' },
                 ] as { id: TeamMode; label: string }[]
               ).map((m) => (
@@ -709,10 +710,12 @@ export function LobbyOverlay({
                   type="button"
                   onClick={() => onSelectTeamMode(m.id)}
                   className={`rounded-lg border px-1.5 py-1.5 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    m.id === 'custom' ? 'col-span-2' : ''
-                  } ${
                     teamMode === m.id
-                      ? 'border-sky-400 bg-sky-500/20 text-sky-300'
+                      ? m.id === '1v500'
+                        ? 'border-rose-400 bg-rose-500/25 text-rose-200'
+                        : 'border-sky-400 bg-sky-500/20 text-sky-300'
+                      : m.id === '1v500'
+                      ? 'border-rose-400/35 bg-rose-500/10 text-rose-300 hover:border-rose-400/70'
                       : 'border-white/10 bg-white/5 text-slate-300 hover:border-white/25'
                   }`}
                 >
@@ -755,21 +758,21 @@ export function LobbyOverlay({
                     </button>
                   </div>
                   <span className="font-bold text-slate-400">vs</span>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1">
                     <span className="font-bold text-rose-300">Đội B:</span>
                     <button
                       type="button"
                       onClick={() =>
                         onChangeCustomConfig({
                           ...customConfig,
-                          teamBSize: Math.max(1, customConfig.teamBSize - 1),
+                          teamBSize: Math.max(1, customConfig.teamBSize - (customConfig.teamBSize > 20 ? 10 : 1)),
                         })
                       }
                       className="h-5 w-5 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
                     >
                       -
                     </button>
-                    <span className="w-5 text-center font-mono-hud font-bold text-white">
+                    <span className="w-7 text-center font-mono-hud font-bold text-white">
                       {customConfig.teamBSize}
                     </span>
                     <button
@@ -777,12 +780,24 @@ export function LobbyOverlay({
                       onClick={() =>
                         onChangeCustomConfig({
                           ...customConfig,
-                          teamBSize: Math.min(10, customConfig.teamBSize + 1),
+                          teamBSize: Math.min(500, customConfig.teamBSize + (customConfig.teamBSize >= 20 ? 10 : 1)),
                         })
                       }
                       className="h-5 w-5 rounded bg-white/10 font-bold text-white hover:bg-white/20 cursor-pointer"
                     >
                       +
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeCustomConfig({
+                          ...customConfig,
+                          teamBSize: 500,
+                        })
+                      }
+                      className="rounded bg-rose-500/25 px-1.5 py-0.5 text-[10px] font-bold text-rose-200 hover:bg-rose-500/40 cursor-pointer"
+                    >
+                      500
                     </button>
                   </div>
                 </div>
@@ -822,7 +837,7 @@ export function LobbyOverlay({
               className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/12 px-2.5 py-1.5 text-[11px] font-bold text-amber-300 hover:bg-amber-500/20 cursor-pointer"
             >
               <Users className="h-3.5 w-3.5 shrink-0" />
-              <span>Phòng Tùy Chỉnh (10v10 Không AI · 2v10 · Chọn Phe)</span>
+              <span>Phòng Tùy Chỉnh (1v500 · 10v10 Không AI · 2v10)</span>
             </button>
 
             <div className="grid grid-cols-2 gap-1.5">

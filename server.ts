@@ -28,7 +28,7 @@ interface ClientSession {
   roomId: string | null;
 }
 
-type TeamMode = 'solo' | '2v2' | 'squad' | '5v5' | '10v10' | '2v10' | 'custom';
+type TeamMode = 'solo' | '2v2' | 'squad' | '5v5' | '10v10' | '2v10' | '1v500' | 'custom';
 type MatchStartStyle = 'plane' | 'arena';
 
 interface PartyMember {
@@ -201,6 +201,7 @@ function parseTeamMode(raw: unknown, fallback: TeamMode = '10v10'): TeamMode {
     raw === '5v5' ||
     raw === '10v10' ||
     raw === '2v10' ||
+    raw === '1v500' ||
     raw === 'custom'
   ) {
     return raw;
@@ -208,10 +209,10 @@ function parseTeamMode(raw: unknown, fallback: TeamMode = '10v10'): TeamMode {
   return fallback;
 }
 
-function clampSideSize(raw: unknown, fallback: number): number {
+function clampSideSize(raw: unknown, fallback: number, max = 10): number {
   const n = Math.round(Number(raw));
   if (!Number.isFinite(n)) return fallback;
-  return Math.max(1, Math.min(10, n));
+  return Math.max(1, Math.min(max, n));
 }
 
 function normalizeTeamSizes(
@@ -224,10 +225,11 @@ function normalizeTeamSizes(
   if (mode === '5v5') return { teamASize: 5, teamBSize: 5 };
   if (mode === '10v10') return { teamASize: 10, teamBSize: 10 };
   if (mode === '2v10') return { teamASize: 2, teamBSize: 10 };
+  if (mode === '1v500') return { teamASize: 1, teamBSize: 500 };
   if (mode === 'custom') {
     return {
-      teamASize: clampSideSize(rawA, 4),
-      teamBSize: clampSideSize(rawB, 4),
+      teamASize: clampSideSize(rawA, 4, 10),
+      teamBSize: clampSideSize(rawB, 4, 500),
     };
   }
   return { teamASize: 1, teamBSize: 19 };
@@ -824,8 +826,8 @@ async function startServer() {
           if (p.teamMode === undefined || p.teamMode === 'custom') {
             party.teamMode = 'custom';
           }
-          if (p.teamASize !== undefined) party.teamASize = clampSideSize(p.teamASize, party.teamASize);
-          if (p.teamBSize !== undefined) party.teamBSize = clampSideSize(p.teamBSize, party.teamBSize);
+          if (p.teamASize !== undefined) party.teamASize = clampSideSize(p.teamASize, party.teamASize, 10);
+          if (p.teamBSize !== undefined) party.teamBSize = clampSideSize(p.teamBSize, party.teamBSize, 500);
         }
         if (typeof p.allowAi === 'boolean') party.allowAi = p.allowAi;
         if (p.startStyle === 'plane' || p.startStyle === 'arena') party.startStyle = p.startStyle;
@@ -856,7 +858,7 @@ async function startServer() {
           }
         }
         if (teamA.length > party.teamASize) party.teamASize = Math.min(10, teamA.length);
-        if (teamB.length > party.teamBSize) party.teamBSize = Math.min(10, teamB.length);
+        if (teamB.length > party.teamBSize) party.teamBSize = Math.min(500, teamB.length);
 
         broadcastParty(party);
         return;
